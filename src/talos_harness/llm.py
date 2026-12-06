@@ -17,8 +17,17 @@ def create_client(config: AgentConfig) -> OpenAI:
     return OpenAI(api_key=config.api_key, base_url=config.base_url)
 
 
-def call_llm(client: OpenAI, model: str, messages: list[dict[str, Any]]):
-    response = client.chat.completions.create(model=model, messages=messages)
+def call_llm(
+    client: OpenAI,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+):
+    kwargs: dict[str, Any] = {"model": model, "messages": messages}
+    if tools:
+        kwargs["tools"] = tools
+
+    response = client.chat.completions.create(**kwargs)
     message = response.choices[0].message
 
     usage_data = response.usage
