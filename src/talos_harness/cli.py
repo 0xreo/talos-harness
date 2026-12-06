@@ -6,7 +6,9 @@ from rich.panel import Panel
 from rich.status import Status
 
 from talos_harness.agent import Agent
+from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
+from talos_harness.session import SessionStore, new_session_id
 
 SYSTEM_PROMPT = "You are a helpful coding assistant."
 console = Console()
@@ -90,6 +92,8 @@ def main() -> None:
 
     on_event = create_event_handler(console)
     agent = Agent(config, on_event=on_event)
+    store = SessionStore(config.workspace_dir / ".talos" / "sessions")
+    session_id = new_session_id()
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": agent.system_prompt}]
 
@@ -100,20 +104,24 @@ def main() -> None:
             console.print("\n[dim]Bye.[/dim]")
             break
 
-        cmd = user_input.strip()
-        if not cmd:
+        if not user_input.strip():
             continue
-        if cmd == "/exit":
-            console.print("[dim]Bye.[/dim]")
-            break
-        if cmd == "/clear":
-            messages = [{"role": "system", "content": agent.system_prompt}]
-            console.print("[dim]Conversation cleared.[/dim]")
+
+        result = handle_command(user_input, session_id, messages, agent, store)
+        if result.handled:
+            if result.output:
+                console.print(f"[dim]{result.output}[/dim]")
+            session_id = result.session_id
+            if result.messages is not None:
+                messages = result.messages
+            if result.should_exit:
+                break
             continue
 
         messages.append({"role": "user", "content": user_input})
         try:
             agent.run_turn(messages)
+            store.save(session_id, messages, config.model)
         except Exception as e:
             on_event("error", {"error": str(e)})
 

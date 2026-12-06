@@ -14,6 +14,9 @@ class ContextManager:
         self.seen_files: dict[Path, float] = {}
         self.extra_providers = extra_providers or []
 
+    def reset(self) -> None:
+        self.seen_files.clear()
+
     def record_file(self, path: Path) -> None:
         resolved = path.resolve()
         if resolved.is_file():
