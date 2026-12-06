@@ -58,6 +58,12 @@ def _truncate_output(text: str, max_lines: int = 10, max_chars: int = 500) -> st
 def create_event_handler(console: Console):
     status: Status | None = None
 
+    def stop_spinner() -> None:
+        nonlocal status
+        if status is not None:
+            status.stop()
+            status = None
+
     def on_event(event_type: str, data: dict[str, Any]) -> None:
         nonlocal status
         if event_type == "thinking":
@@ -65,9 +71,7 @@ def create_event_handler(console: Console):
             status.start()
             return
 
-        if status is not None:
-            status.stop()
-            status = None
+        stop_spinner()
 
         if event_type == "tool_call":
             args_str = _format_args(data.get("arguments", {}))
@@ -93,7 +97,23 @@ def create_event_handler(console: Console):
         elif event_type == "error":
             console.print(f"[red]Error: {data.get('error', '')}[/red]")
 
-    return on_event
+    return on_event, stop_spinner
+
+
+def make_approval_handler(stop_spinner):
+    def prompt_approval(tool_name: str, args: dict[str, Any], reason: str) -> str:
+        stop_spinner()
+        args_str = _format_args(args)
+        body = f"[bold]{tool_name}[/bold]({args_str})\n[dim]{reason}[/dim]"
+        console.print(Panel(body, title="Permission Required", border_style="yellow", expand=False))
+        choice = console.input("[bold yellow]Allow? [y]es / [n]o / [a]lways: [/bold yellow]").strip().lower()
+        if choice == "y":
+            return "yes"
+        if choice == "a":
+            return "always"
+        return "no"
+
+    return prompt_approval
 
 
 def main() -> None:
@@ -110,8 +130,8 @@ def main() -> None:
 
     print_banner(config)
 
-    on_event = create_event_handler(console)
-    agent = Agent(config, on_event=on_event)
+    on_event, stop_spinner = create_event_handler(console)
+    agent = Agent(config, on_event=on_event, approval_handler=make_approval_handler(stop_spinner))
     store = SessionStore(config.workspace_dir / ".talos" / "sessions")
 
     if args.resume:

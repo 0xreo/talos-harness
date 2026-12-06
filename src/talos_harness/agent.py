@@ -6,6 +6,7 @@ from typing import Any
 from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager
 from talos_harness.llm import call_llm, create_client
+from talos_harness.permissions import PermissionManager
 from talos_harness.skills import build_skills_prompt, discover_skills
 from talos_harness.todos import TodoManager
 from talos_harness.tools import Tool, create_default_tools, create_skill_tool, create_todo_tool
@@ -19,11 +20,15 @@ class Agent:
         extra_system_prompt: str = "",
         extra_skill_dirs: list[Path] | None = None,
         extra_context_providers: list[Callable[[], str | None]] | None = None,
+        permissions: PermissionManager | None = None,
+        approval_handler: Callable[[str, dict[str, Any], str], str] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         check_steering: Callable[[], str | None] | None = None,
     ) -> None:
         self.config = config
         self.extra_system_prompt = extra_system_prompt
+        self.permissions = permissions or PermissionManager()
+        self.approval_handler = approval_handler
         self.on_event = on_event
         self.check_steering = check_steering
         self.client = create_client(config)
@@ -107,8 +112,24 @@ class Agent:
                     if tool is None:
                         result = f"Error: unknown tool '{name}'"
                     else:
+                        decision, reason = self.permissions.check(name, args)
                         try:
-                            result = tool.fn(**args)
+                            if decision == "deny":
+                                result = f"Permission denied: {reason}"
+                            elif decision == "ask":
+                                if self.approval_handler is None:
+                                    result = f"Permission denied (no approval handler configured): {reason}"
+                                else:
+                                    choice = self.approval_handler(name, args, reason)
+                                    if choice == "always":
+                                        key = name if name != "bash" else str(args.get("command", "")).strip()
+                                        self.permissions.allow_for_session(key)
+                                    if choice in ("yes", "always"):
+                                        result = tool.fn(**args)
+                                    else:
+                                        result = "User denied permission to run this tool."
+                            else:
+                                result = tool.fn(**args)
                         except Exception as e:
                             result = f"Error running tool '{name}': {e}"
 
