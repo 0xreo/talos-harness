@@ -12,6 +12,17 @@ class UsageStats:
     completion_tokens: int
     cached_tokens: int = 0
 
+    @property
+    def cache_hit_rate(self) -> float:
+        return (self.cached_tokens / self.prompt_tokens * 100) if self.prompt_tokens > 0 else 0.0
+
+    def format_summary(self) -> str:
+        return (
+            f"prompt: {self.prompt_tokens:,} "
+            f"({self.cached_tokens:,} cached, {self.cache_hit_rate:.1f}%) "
+            f"| completion: {self.completion_tokens:,}"
+        )
+
 
 def create_client(config: AgentConfig) -> OpenAI:
     return OpenAI(api_key=config.api_key, base_url=config.base_url)

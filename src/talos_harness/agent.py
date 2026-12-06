@@ -31,24 +31,21 @@ class Agent:
             self.on_event(event_type, data)
 
     def run_turn(self, messages: list[dict[str, Any]], max_steps: int = 20) -> str:
-        for _ in range(max_steps):
+        for step in range(max_steps):
             if self.check_steering is not None:
                 steered = self.check_steering()
                 if steered:
                     messages.append({"role": "user", "content": steered})
                     self._emit("steering", {"content": steered})
 
+            self._emit("thinking", {"step": step + 1})
             message, usage = call_llm(
                 self.client,
                 self.config.model,
                 messages,
                 tools=self.tool_schemas,
             )
-            self._emit("usage", {
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "cached_tokens": usage.cached_tokens,
-            })
+            self._emit("usage", {"usage": usage})
 
             messages.append(message.model_dump(exclude_none=True))
 
@@ -93,11 +90,7 @@ if __name__ == "__main__":
             preview = data["result"][:200]
             print(f"[tool_result] {data['name']}: {preview}")
         elif event_type == "usage":
-            print(
-                f"[usage] prompt={data['prompt_tokens']} "
-                f"completion={data['completion_tokens']} "
-                f"cached={data['cached_tokens']}"
-            )
+            print(f"[usage] {data['usage'].format_summary()}")
 
     agent = Agent(AgentConfig.from_env(), on_event=print_event)
     messages: list[dict[str, Any]] = [
