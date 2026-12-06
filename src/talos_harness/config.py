@@ -14,7 +14,10 @@ class AgentConfig:
 
     @classmethod
     def from_env(cls, workspace_dir: Path | None = None) -> "AgentConfig":
-        load_dotenv()
+        global_env = Path.home() / ".talos" / ".env"
+        if global_env.exists():
+            load_dotenv(global_env)
+        load_dotenv(override=True)
 
         api_key = os.getenv("LLM_API_KEY")
         if not api_key:

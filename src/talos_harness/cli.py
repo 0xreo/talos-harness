@@ -1,3 +1,5 @@
+import argparse
+from pathlib import Path
 from typing import Any
 
 from rich.console import Console
@@ -87,15 +89,35 @@ def create_event_handler(console: Console):
 
 
 def main() -> None:
-    config = AgentConfig.from_env()
+    parser = argparse.ArgumentParser(description="talos_harness CLI")
+    parser.add_argument("-r", "--resume", help="Resume an existing session by ID")
+    parser.add_argument("-m", "--model", help="Override LLM_MODEL for this run")
+    parser.add_argument("-d", "--dir", type=Path, help="Override workspace directory")
+    args = parser.parse_args()
+
+    workspace_dir = args.dir.resolve() if args.dir else None
+    config = AgentConfig.from_env(workspace_dir=workspace_dir)
+    if args.model:
+        config.model = args.model
+
     print_banner(config)
 
     on_event = create_event_handler(console)
     agent = Agent(config, on_event=on_event)
     store = SessionStore(config.workspace_dir / ".talos" / "sessions")
-    session_id = new_session_id()
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": agent.system_prompt}]
+    if args.resume:
+        try:
+            data = store.load(args.resume)
+            session_id = data["id"]
+            messages = data["messages"]
+            console.print(f"[dim]Resumed session {session_id}.[/dim]")
+        except FileNotFoundError:
+            console.print(f"[red]Session not found: {args.resume}[/red]")
+            return
+    else:
+        session_id = new_session_id()
+        messages = [{"role": "system", "content": agent.system_prompt}]
 
     while True:
         try:
