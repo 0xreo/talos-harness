@@ -78,6 +78,8 @@ def create_event_handler(console: Console):
             console.print(Panel(Markdown(content), title="Assistant", border_style="green"))
         elif event_type == "steering":
             console.print(f"[yellow][steering] {data.get('content', '')}[/yellow]")
+        elif event_type == "error":
+            console.print(f"[red]Error: {data.get('error', '')}[/red]")
 
     return on_event
 
@@ -89,11 +91,7 @@ def main() -> None:
     on_event = create_event_handler(console)
     agent = Agent(config, on_event=on_event)
 
-    system_content = SYSTEM_PROMPT
-    if agent.extra_system_prompt:
-        system_content = f"{SYSTEM_PROMPT}\n\n{agent.extra_system_prompt}"
-
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": agent.system_prompt}]
 
     while True:
         try:
@@ -109,12 +107,15 @@ def main() -> None:
             console.print("[dim]Bye.[/dim]")
             break
         if cmd == "/clear":
-            messages = [{"role": "system", "content": system_content}]
+            messages = [{"role": "system", "content": agent.system_prompt}]
             console.print("[dim]Conversation cleared.[/dim]")
             continue
 
         messages.append({"role": "user", "content": user_input})
-        agent.run_turn(messages)
+        try:
+            agent.run_turn(messages)
+        except Exception as e:
+            on_event("error", {"error": str(e)})
 
 
 if __name__ == "__main__":

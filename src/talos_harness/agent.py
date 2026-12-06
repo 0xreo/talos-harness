@@ -1,10 +1,12 @@
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from talos_harness.config import AgentConfig
 from talos_harness.llm import call_llm, create_client
-from talos_harness.tools import Tool, create_default_tools
+from talos_harness.skills import build_skills_prompt, discover_skills
+from talos_harness.tools import Tool, create_default_tools, create_skill_tool
 
 
 class Agent:
@@ -13,6 +15,7 @@ class Agent:
         config: AgentConfig,
         extra_tools: list[Tool] | None = None,
         extra_system_prompt: str = "",
+        extra_skill_dirs: list[Path] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         check_steering: Callable[[], str | None] | None = None,
     ) -> None:
@@ -22,7 +25,20 @@ class Agent:
         self.check_steering = check_steering
         self.client = create_client(config)
 
+        base_prompt = "You are a helpful coding assistant."
+        if extra_system_prompt:
+            base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
+
+        self.skills = discover_skills(config.workspace_dir, extra_skill_dirs)
+        if self.skills:
+            base_prompt = f"{base_prompt}\n\n{build_skills_prompt(self.skills)}"
+
+        self.system_prompt = base_prompt
+
         all_tools = create_default_tools(config.workspace_dir) + (extra_tools or [])
+        if self.skills:
+            all_tools.append(create_skill_tool(self.skills))
+
         self.tools: dict[str, Tool] = {t.name: t for t in all_tools}
         self.tool_schemas = [t.to_openai_schema() for t in self.tools.values()]
 

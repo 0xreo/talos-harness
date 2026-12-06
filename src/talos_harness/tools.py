@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from talos_harness.skills import Skill, read_skill
+
 
 @dataclass
 class Tool:
@@ -90,3 +92,21 @@ def create_default_tools(workspace_dir: Path) -> list[Tool]:
     )
 
     return [bash_tool, read_file_tool]
+
+
+def create_skill_tool(skills: dict[str, Skill]) -> Tool:
+    return Tool(
+        name="read_skill",
+        description="Load the full instructions for an available skill by name.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The name of the skill to load.",
+                },
+            },
+            "required": ["name"],
+        },
+        fn=lambda name: read_skill(name, skills),
+    )
