@@ -6,6 +6,7 @@ from typing import Any
 
 from talos_harness.context import ContextManager
 from talos_harness.skills import Skill, read_skill
+from talos_harness.todos import TodoItem, TodoManager
 
 
 @dataclass
@@ -222,4 +223,41 @@ def create_skill_tool(skills: dict[str, Skill]) -> Tool:
             "required": ["name"],
         },
         fn=lambda name: read_skill(name, skills),
+    )
+
+
+def create_todo_tool(
+    todo_manager: TodoManager,
+    on_update: Callable[[list[TodoItem]], None] | None = None,
+) -> Tool:
+    def _write_todos(items: list[dict[str, Any]]) -> str:
+        result = todo_manager.update(items)
+        if not result.startswith("Error:") and on_update is not None:
+            on_update(todo_manager.items)
+        return result
+
+    return Tool(
+        name="write_todos",
+        description="Replace the current task list. Use this for multi-step tasks to track progress.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "done"],
+                            },
+                        },
+                        "required": ["content", "status"],
+                    },
+                },
+            },
+            "required": ["items"],
+        },
+        fn=_write_todos,
     )

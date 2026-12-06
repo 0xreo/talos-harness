@@ -82,6 +82,14 @@ def create_event_handler(console: Console):
             console.print(Panel(Markdown(content), title="Assistant", border_style="green"))
         elif event_type == "steering":
             console.print(f"[yellow][steering] {data.get('content', '')}[/yellow]")
+        elif event_type == "todos_updated":
+            icons = {
+                "done": "[green]✓[/green]",
+                "in_progress": "[yellow]▶[/yellow]",
+                "pending": "[dim]○[/dim]",
+            }
+            lines = [f"{icons.get(t.status, '○')} {t.content}" for t in data.get("items", [])]
+            console.print(Panel("\n".join(lines), title="TODOs", border_style="cyan", expand=False))
         elif event_type == "error":
             console.print(f"[red]Error: {data.get('error', '')}[/red]")
 

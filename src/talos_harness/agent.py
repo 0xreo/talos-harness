@@ -7,7 +7,8 @@ from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager
 from talos_harness.llm import call_llm, create_client
 from talos_harness.skills import build_skills_prompt, discover_skills
-from talos_harness.tools import Tool, create_default_tools, create_skill_tool
+from talos_harness.todos import TodoManager
+from talos_harness.tools import Tool, create_default_tools, create_skill_tool, create_todo_tool
 
 
 class Agent:
@@ -31,7 +32,9 @@ class Agent:
             "You are a helpful coding assistant. "
             "Always read a file with read_file before editing it. "
             "Use str_replace for targeted edits to existing files; "
-            "use write_file only for new files or full rewrites."
+            "use write_file only for new files or full rewrites. "
+            "For multi-step tasks (3+ steps), use write_todos to plan your work first. "
+            "Keep at most one item in_progress at a time, and mark items done as soon as you finish them."
         )
         if extra_system_prompt:
             base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
@@ -41,10 +44,19 @@ class Agent:
             base_prompt = f"{base_prompt}\n\n{build_skills_prompt(self.skills)}"
 
         self.system_prompt = base_prompt
-        self.context = ContextManager(config.workspace_dir, extra_context_providers)
+        self.todos = TodoManager()
+
+        providers = [self.todos.format_for_context, *(extra_context_providers or [])]
+        self.context = ContextManager(config.workspace_dir, providers)
 
         all_tools = create_default_tools(config.workspace_dir, context=self.context) + (
             extra_tools or []
+        )
+        all_tools.append(
+            create_todo_tool(
+                self.todos,
+                on_update=lambda items: self._emit("todos_updated", {"items": items}),
+            )
         )
         if self.skills:
             all_tools.append(create_skill_tool(self.skills))

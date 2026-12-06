@@ -45,6 +45,7 @@ def handle_command(
 
     if cmd in ("/new", "/clear"):
         agent.context.reset()
+        agent.todos.clear()
         return CommandResult(
             handled=True,
             output="Started a new session.",
