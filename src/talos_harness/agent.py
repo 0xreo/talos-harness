@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from talos_harness.config import AgentConfig
+from talos_harness.context import ContextManager
 from talos_harness.llm import call_llm, create_client
 from talos_harness.skills import build_skills_prompt, discover_skills
 from talos_harness.tools import Tool, create_default_tools, create_skill_tool
@@ -16,6 +17,7 @@ class Agent:
         extra_tools: list[Tool] | None = None,
         extra_system_prompt: str = "",
         extra_skill_dirs: list[Path] | None = None,
+        extra_context_providers: list[Callable[[], str | None]] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         check_steering: Callable[[], str | None] | None = None,
     ) -> None:
@@ -39,8 +41,11 @@ class Agent:
             base_prompt = f"{base_prompt}\n\n{build_skills_prompt(self.skills)}"
 
         self.system_prompt = base_prompt
+        self.context = ContextManager(config.workspace_dir, extra_context_providers)
 
-        all_tools = create_default_tools(config.workspace_dir) + (extra_tools or [])
+        all_tools = create_default_tools(config.workspace_dir, context=self.context) + (
+            extra_tools or []
+        )
         if self.skills:
             all_tools.append(create_skill_tool(self.skills))
 
@@ -60,10 +65,12 @@ class Agent:
                     self._emit("steering", {"content": steered})
 
             self._emit("thinking", {"step": step + 1})
+            reminder = self.context.build_reminder()
+            payload = messages + [reminder] if reminder else messages
             message, usage = call_llm(
                 self.client,
                 self.config.model,
-                messages,
+                payload,
                 tools=self.tool_schemas,
             )
             self._emit("usage", {"usage": usage})

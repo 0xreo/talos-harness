@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from talos_harness.context import ContextManager
 from talos_harness.skills import Skill, read_skill
 
 
@@ -56,20 +57,29 @@ def _resolve_path(path: str, cwd: Path) -> Path:
     return target
 
 
-def read_file(path: str, cwd: Path) -> str:
+def read_file(path: str, cwd: Path, context: ContextManager | None = None) -> str:
     target = _resolve_path(path, cwd)
     if not target.is_file():
         return f"Error: file not found: {path}"
 
     text = target.read_text(encoding="utf-8", errors="replace")
+    if context is not None:
+        context.record_file(target)
     lines = text.splitlines()
     return "\n".join(f"{i}: {line}" for i, line in enumerate(lines, start=1))
 
 
-def write_file(path: str, content: str, cwd: Path) -> str:
+def write_file(
+    path: str,
+    content: str,
+    cwd: Path,
+    context: ContextManager | None = None,
+) -> str:
     target = _resolve_path(path, cwd)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
+    if context is not None:
+        context.record_file(target)
     return f"Wrote {len(content)} characters to {path}"
 
 
@@ -79,6 +89,7 @@ def str_replace(
     new_str: str,
     cwd: Path,
     allow_multi_edit: bool = False,
+    context: ContextManager | None = None,
 ) -> str:
     target = _resolve_path(path, cwd)
     if not target.is_file():
@@ -97,10 +108,15 @@ def str_replace(
 
     updated = content.replace(old_str, new_str)
     target.write_text(updated, encoding="utf-8")
+    if context is not None:
+        context.record_file(target)
     return f"Replaced {count} occurrence(s) in {path}."
 
 
-def create_default_tools(workspace_dir: Path) -> list[Tool]:
+def create_default_tools(
+    workspace_dir: Path,
+    context: ContextManager | None = None,
+) -> list[Tool]:
     bash_tool = Tool(
         name="bash",
         description="Run a shell command in the workspace directory.",
@@ -130,7 +146,7 @@ def create_default_tools(workspace_dir: Path) -> list[Tool]:
             },
             "required": ["path"],
         },
-        fn=lambda path: read_file(path, cwd=workspace_dir),
+        fn=lambda path: read_file(path, cwd=workspace_dir, context=context),
     )
 
     write_file_tool = Tool(
@@ -150,7 +166,7 @@ def create_default_tools(workspace_dir: Path) -> list[Tool]:
             },
             "required": ["path", "content"],
         },
-        fn=lambda path, content: write_file(path, content, cwd=workspace_dir),
+        fn=lambda path, content: write_file(path, content, cwd=workspace_dir, context=context),
     )
 
     str_replace_tool = Tool(
@@ -184,6 +200,7 @@ def create_default_tools(workspace_dir: Path) -> list[Tool]:
             new_str,
             cwd=workspace_dir,
             allow_multi_edit=allow_multi_edit,
+            context=context,
         ),
     )
 
