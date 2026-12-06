@@ -25,7 +25,12 @@ class Agent:
         self.check_steering = check_steering
         self.client = create_client(config)
 
-        base_prompt = "You are a helpful coding assistant."
+        base_prompt = (
+            "You are a helpful coding assistant. "
+            "Always read a file with read_file before editing it. "
+            "Use str_replace for targeted edits to existing files; "
+            "use write_file only for new files or full rewrites."
+        )
         if extra_system_prompt:
             base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
 

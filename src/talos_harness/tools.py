@@ -48,14 +48,56 @@ def run_shell(command: str, cwd: Path, timeout: int = 30) -> str:
     return output or "(no output)"
 
 
+def _resolve_path(path: str, cwd: Path) -> Path:
+    base = cwd.resolve()
+    target = (base / path).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"Path '{path}' is outside the workspace directory")
+    return target
+
+
 def read_file(path: str, cwd: Path) -> str:
-    target = (cwd / path).resolve()
+    target = _resolve_path(path, cwd)
     if not target.is_file():
         return f"Error: file not found: {path}"
 
     text = target.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     return "\n".join(f"{i}: {line}" for i, line in enumerate(lines, start=1))
+
+
+def write_file(path: str, content: str, cwd: Path) -> str:
+    target = _resolve_path(path, cwd)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"Wrote {len(content)} characters to {path}"
+
+
+def str_replace(
+    path: str,
+    old_str: str,
+    new_str: str,
+    cwd: Path,
+    allow_multi_edit: bool = False,
+) -> str:
+    target = _resolve_path(path, cwd)
+    if not target.is_file():
+        return f"Error: file not found: {path}"
+
+    content = target.read_text(encoding="utf-8")
+    count = content.count(old_str)
+
+    if count == 0:
+        return f"Error: old_str not found in {path}."
+    if count > 1 and not allow_multi_edit:
+        return (
+            f"Error: old_str matched {count} times in {path}. "
+            "Include more surrounding lines to make it unique, or set allow_multi_edit=True."
+        )
+
+    updated = content.replace(old_str, new_str)
+    target.write_text(updated, encoding="utf-8")
+    return f"Replaced {count} occurrence(s) in {path}."
 
 
 def create_default_tools(workspace_dir: Path) -> list[Tool]:
@@ -91,7 +133,61 @@ def create_default_tools(workspace_dir: Path) -> list[Tool]:
         fn=lambda path: read_file(path, cwd=workspace_dir),
     )
 
-    return [bash_tool, read_file_tool]
+    write_file_tool = Tool(
+        name="write_file",
+        description="Write content to a file in the workspace, creating parent directories if needed.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file, relative to the workspace.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "The full content to write to the file.",
+                },
+            },
+            "required": ["path", "content"],
+        },
+        fn=lambda path, content: write_file(path, content, cwd=workspace_dir),
+    )
+
+    str_replace_tool = Tool(
+        name="str_replace",
+        description="Replace an exact string in a file in the workspace.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file, relative to the workspace.",
+                },
+                "old_str": {
+                    "type": "string",
+                    "description": "The exact text to replace.",
+                },
+                "new_str": {
+                    "type": "string",
+                    "description": "The replacement text.",
+                },
+                "allow_multi_edit": {
+                    "type": "boolean",
+                    "description": "Allow replacing multiple occurrences if old_str appears more than once.",
+                },
+            },
+            "required": ["path", "old_str", "new_str"],
+        },
+        fn=lambda path, old_str, new_str, allow_multi_edit=False: str_replace(
+            path,
+            old_str,
+            new_str,
+            cwd=workspace_dir,
+            allow_multi_edit=allow_multi_edit,
+        ),
+    )
+
+    return [bash_tool, read_file_tool, write_file_tool, str_replace_tool]
 
 
 def create_skill_tool(skills: dict[str, Skill]) -> Tool:
