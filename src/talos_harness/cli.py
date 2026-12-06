@@ -16,11 +16,19 @@ SYSTEM_PROMPT = "You are a helpful coding assistant."
 console = Console()
 
 
-def print_banner(config: AgentConfig) -> None:
+def print_banner(config: AgentConfig, sandbox_backend: str = "windows-env-only") -> None:
+    if sandbox_backend == "bwrap":
+        sandbox_line = f"Sandbox: [green]{sandbox_backend}[/green]"
+    elif sandbox_backend == "windows-env-only":
+        sandbox_line = f"Sandbox: [yellow]{sandbox_backend} (secrets scrubbed)[/yellow]"
+    else:
+        sandbox_line = f"Sandbox: [dim]{sandbox_backend}[/dim]"
+
     body = (
         f"[bold]talos_harness[/bold]\n"
         f"Model: [cyan]{config.model}[/cyan]\n"
-        f"Workspace: [dim]{config.workspace_dir}[/dim]"
+        f"Workspace: [dim]{config.workspace_dir}[/dim]\n"
+        f"{sandbox_line}"
     )
     console.print(Panel(body, border_style="cyan", expand=False))
 
@@ -128,10 +136,9 @@ def main() -> None:
     if args.model:
         config.model = args.model
 
-    print_banner(config)
-
     on_event, stop_spinner = create_event_handler(console)
     agent = Agent(config, on_event=on_event, approval_handler=make_approval_handler(stop_spinner))
+    print_banner(config, agent.sandbox_backend)
     store = SessionStore(config.workspace_dir / ".talos" / "sessions")
 
     if args.resume:

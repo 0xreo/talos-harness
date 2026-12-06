@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from talos_harness.context import ContextManager
+from talos_harness.sandbox import run_sandboxed
 from talos_harness.skills import Skill, read_skill
 from talos_harness.todos import TodoItem, TodoManager
 
@@ -27,7 +28,15 @@ class Tool:
         }
 
 
-def run_shell(command: str, cwd: Path, timeout: int = 30) -> str:
+def run_shell(
+    command: str,
+    cwd: Path,
+    timeout: int = 30,
+    sandbox_enabled: bool = True,
+) -> str:
+    if sandbox_enabled:
+        return run_sandboxed(command, cwd, timeout=timeout)
+
     try:
         result = subprocess.run(
             command,
@@ -117,6 +126,7 @@ def str_replace(
 def create_default_tools(
     workspace_dir: Path,
     context: ContextManager | None = None,
+    sandbox_enabled: bool = True,
 ) -> list[Tool]:
     bash_tool = Tool(
         name="bash",
@@ -131,7 +141,7 @@ def create_default_tools(
             },
             "required": ["command"],
         },
-        fn=lambda command: run_shell(command, cwd=workspace_dir),
+        fn=lambda command: run_shell(command, cwd=workspace_dir, sandbox_enabled=sandbox_enabled),
     )
 
     read_file_tool = Tool(

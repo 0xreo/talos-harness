@@ -7,6 +7,7 @@ from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager
 from talos_harness.llm import call_llm, create_client
 from talos_harness.permissions import PermissionManager
+from talos_harness.sandbox import detect_backend
 from talos_harness.skills import build_skills_prompt, discover_skills
 from talos_harness.todos import TodoManager
 from talos_harness.tools import Tool, create_default_tools, create_skill_tool, create_todo_tool
@@ -22,6 +23,7 @@ class Agent:
         extra_context_providers: list[Callable[[], str | None]] | None = None,
         permissions: PermissionManager | None = None,
         approval_handler: Callable[[str, dict[str, Any], str], str] | None = None,
+        sandbox_enabled: bool = True,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         check_steering: Callable[[], str | None] | None = None,
     ) -> None:
@@ -29,6 +31,7 @@ class Agent:
         self.extra_system_prompt = extra_system_prompt
         self.permissions = permissions or PermissionManager()
         self.approval_handler = approval_handler
+        self.sandbox_backend = detect_backend() if sandbox_enabled else "disabled"
         self.on_event = on_event
         self.check_steering = check_steering
         self.client = create_client(config)
@@ -54,9 +57,11 @@ class Agent:
         providers = [self.todos.format_for_context, *(extra_context_providers or [])]
         self.context = ContextManager(config.workspace_dir, providers)
 
-        all_tools = create_default_tools(config.workspace_dir, context=self.context) + (
-            extra_tools or []
-        )
+        all_tools = create_default_tools(
+            config.workspace_dir,
+            context=self.context,
+            sandbox_enabled=sandbox_enabled,
+        ) + (extra_tools or [])
         all_tools.append(
             create_todo_tool(
                 self.todos,
