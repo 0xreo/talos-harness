@@ -1,0 +1,237 @@
+Screen {
+    background: #0b0b0c;
+    color: #e4e4e7;
+    layout: vertical;
+}
+
+#workspace {
+    height: 1fr;
+    width: 100%;
+    align: center middle;
+}
+
+Screen.in-chat #workspace {
+    align: center top;
+}
+
+#hero {
+    width: 100%;
+    height: auto;
+    content-align: center middle;
+    text-align: center;
+    margin-bottom: 2;
+}
+
+Screen.in-chat #hero {
+    display: none;
+}
+
+#chat-scroll {
+    display: none;
+    height: 1fr;
+    width: 100%;
+    padding: 1 4;
+    scrollbar-size: 1 1;
+}
+
+Screen.in-chat #chat-scroll {
+    display: block;
+}
+
+#prompt-center {
+    width: 100%;
+    height: auto;
+    align: center middle;
+}
+
+#prompt-wrap {
+    width: 76;
+    max-width: 90%;
+    height: auto;
+}
+
+Screen.in-chat #prompt-wrap {
+    width: 100%;
+    max-width: 100%;
+    padding: 0 4 1 4;
+}
+
+#slash-popup {
+    display: none;
+    height: auto;
+    max-height: 12;
+    background: #18181b;
+    border-left: heavy #5b8af5;
+    border-top: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 0 1;
+    margin-bottom: 0;
+}
+
+#slash-popup > .option-list--option-highlighted {
+    background: #263448;
+    color: #ffffff;
+}
+
+#prompt-card {
+    background: #18181b;
+    border-left: heavy #5b8af5;
+    padding: 1 2;
+    height: auto;
+}
+
+#prompt-input {
+    background: #18181b;
+    border: none;
+    height: auto;
+    min-height: 1;
+    max-height: 8;
+    padding: 0;
+    color: #f4f4f5;
+}
+
+#prompt-input:focus {
+    border: none;
+}
+
+#prompt-input > .text-area--cursor-line {
+    background: #18181b;
+}
+
+#prompt-input > .text-area--placeholder {
+    color: #71717a;
+}
+
+#prompt-footer {
+    color: #71717a;
+    height: 1;
+    margin-top: 1;
+}
+
+#prompt-hints {
+    height: 1;
+    color: #71717a;
+    margin-top: 0;
+    padding: 0 1;
+}
+
+#hint-left {
+    width: 1fr;
+    color: #71717a;
+}
+
+#hint-right {
+    width: auto;
+    color: #71717a;
+    text-align: right;
+}
+
+.user-msg {
+    background: #18181b;
+    border-left: thick #5b8af5;
+    padding: 1 2;
+    margin: 1 0;
+    color: #f4f4f5;
+}
+
+.assistant-msg {
+    margin: 1 0;
+    padding: 0 1;
+    height: auto;
+}
+
+.assistant-meta {
+    color: #71717a;
+    margin-top: 1;
+    height: 1;
+}
+
+.tool-card {
+    background: #121215;
+    border-left: thick #3f3f46;
+    margin: 0 0 1 0;
+    padding: 0 1;
+}
+
+.tool-card > Contents {
+    padding: 0 1 1 2;
+    color: #a1a1aa;
+}
+
+.todo-card {
+    background: #121215;
+    border-left: thick #5b8af5;
+    padding: 1 2;
+    margin: 0 0 1 0;
+}
+
+.system-note {
+    color: #71717a;
+    margin: 0 0 1 1;
+}
+
+#thinking-indicator {
+    display: none;
+    color: #71717a;
+    margin: 0 0 1 1;
+    height: 1;
+}
+
+#status-bar {
+    dock: bottom;
+    height: 1;
+    background: #0b0b0c;
+    color: #71717a;
+    padding: 0 2;
+}
+
+#status-left {
+    width: 1fr;
+    color: #71717a;
+}
+
+#status-right {
+    width: auto;
+    color: #71717a;
+    text-align: right;
+}
+
+ApprovalModal {
+    align: center middle;
+    background: rgba(0, 0, 0, 0.7);
+}
+
+#approval-dialog {
+    width: 72;
+    max-width: 90%;
+    height: auto;
+    background: #18181b;
+    border-left: thick #eab308;
+    padding: 1 2;
+}
+
+#approval-title {
+    text-style: bold;
+    color: #eab308;
+    margin-bottom: 1;
+}
+
+#approval-body {
+    color: #e4e4e7;
+    margin-bottom: 1;
+}
+
+#approval-reason {
+    color: #71717a;
+    margin-bottom: 1;
+}
+
+#approval-buttons {
+    height: auto;
+    align: right middle;
+}
+
+#approval-buttons Button {
+    margin-left: 1;
+}

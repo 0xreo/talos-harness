@@ -155,12 +155,19 @@ def main() -> None:
     parser.add_argument("-r", "--resume", help="Resume an existing session by ID")
     parser.add_argument("-m", "--model", help="Override LLM_MODEL for this run")
     parser.add_argument("-d", "--dir", type=Path, help="Override workspace directory")
+    parser.add_argument("--plain", action="store_true", help="Use plain Rich REPL instead of Textual TUI")
     args = parser.parse_args()
 
     workspace_dir = args.dir.resolve() if args.dir else None
     config = AgentConfig.from_env(workspace_dir=workspace_dir)
     if args.model:
         config.model = args.model
+
+    if not args.plain:
+        from talos_harness.tui import TalosApp
+
+        TalosApp(config, resume_id=args.resume).run()
+        return
 
     on_event, stop_spinner = create_event_handler(console)
     agent = Agent(config, on_event=on_event, approval_handler=make_approval_handler(stop_spinner))

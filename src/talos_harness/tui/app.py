@@ -1,0 +1,298 @@
+import threading
+from pathlib import Path
+from typing import Any
+
+from textual import work
+from textual.app import App, ComposeResult, SystemCommand
+from textual.containers import Center, Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
+from textual.widgets import OptionList, Static, TextArea
+
+from talos_harness.agent import Agent
+from talos_harness.commands import handle_command
+from talos_harness.config import AgentConfig
+from talos_harness.session import SessionStore, new_session_id
+from talos_harness.tui.modals import ApprovalModal
+from talos_harness.tui.widgets import (
+    AssistantMessage,
+    HeroLogo,
+    PromptCard,
+    PromptInput,
+    SlashPopup,
+    StatusBar,
+    ToolCard,
+    UserMessage,
+)
+
+
+def _format_tool_title(name: str, args: dict[str, Any]) -> str:
+    parts = []
+    for k, v in args.items():
+        val = repr(v)
+        if len(val) > 50:
+            val = val[:50] + "..."
+        parts.append(f"{k}={val}")
+    return f"{name}({', '.join(parts)})"
+
+
+class TalosApp(App):
+    TITLE = "Talos"
+    CSS_PATH = "styles.tcss"
+
+    BINDINGS = [
+        ("ctrl+l", "run_slash('/clear')", "Clear chat"),
+    ]
+
+    def __init__(self, config: AgentConfig, resume_id: str | None = None) -> None:
+        super().__init__()
+        self.config = config
+        self.resume_id = resume_id
+        self.store = SessionStore(config.workspace_dir / ".talos" / "sessions")
+        self.agent = Agent(
+            config,
+            on_event=self._on_agent_event,
+            approval_handler=self._approval_bridge,
+        )
+        self.session_id = new_session_id()
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.agent.system_prompt}
+        ]
+        self._pending_tools: list[ToolCard] = []
+
+    def compose(self) -> ComposeResult:
+        short_ws = str(self.config.workspace_dir)
+        home = str(Path.home())
+        if short_ws.startswith(home):
+            short_ws = "~" + short_ws[len(home):]
+
+        with Vertical(id="workspace"):
+            yield HeroLogo(id="hero")
+            yield VerticalScroll(id="chat-scroll")
+            with Center(id="prompt-center"):
+                with Vertical(id="prompt-wrap"):
+                    yield SlashPopup(id="slash-popup")
+                    yield PromptCard(self.config.model, id="prompt-card")
+                    with Horizontal(id="prompt-hints"):
+                        yield Static(short_ws, id="hint-left")
+                        yield Static(
+                            "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands   "
+                            "[bold #e4e4e7]ctrl+l[/bold #e4e4e7] clear",
+                            id="hint-right",
+                        )
+
+        yield StatusBar(len(self.agent.skills), self.agent.sandbox_backend)
+
+    def on_mount(self) -> None:
+        self.query_one("#prompt-input", PromptInput).focus()
+        if self.resume_id:
+            try:
+                data = self.store.load(self.resume_id)
+                self.session_id = data["id"]
+                self.messages = data["messages"]
+                self._render_loaded_session()
+            except FileNotFoundError:
+                self._enter_chat_mode()
+                self._append_note(f"Session not found: {self.resume_id}")
+
+    def get_system_commands(self, screen: Screen):
+        yield from super().get_system_commands(screen)
+        yield SystemCommand("New session (/new)", "Start a fresh session", lambda: self.action_run_slash("/new"))
+        yield SystemCommand("List sessions (/sessions)", "Show saved sessions", lambda: self.action_run_slash("/sessions"))
+        yield SystemCommand("Compact context (/compact)", "Summarize older history", lambda: self.action_run_slash("/compact"))
+        yield SystemCommand("Rewind turn (/rewind)", "Undo the last user turn", lambda: self.action_run_slash("/rewind"))
+        yield SystemCommand("Show TODOs (/todos)", "Display current TODO list", lambda: self.action_run_slash("/todos"))
+
+    def _enter_chat_mode(self) -> None:
+        if not self.screen.has_class("in-chat"):
+            self.screen.add_class("in-chat")
+
+    def _append_to_chat(self, widget) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(widget)
+        scroll.scroll_end(animate=False)
+
+    def _append_note(self, text: str) -> None:
+        self._append_to_chat(Static(text, classes="system-note"))
+
+    def _render_loaded_session(self) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.remove_children()
+        self._enter_chat_mode()
+        for msg in self.messages[1:]:
+            role = msg.get("role")
+            content = msg.get("content") or ""
+            if role == "user" and content:
+                self._append_to_chat(UserMessage(content))
+            elif role == "assistant" and content:
+                self._append_to_chat(AssistantMessage(content, self.config.model))
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "prompt-input":
+            return
+        popup = self.query_one("#slash-popup", SlashPopup)
+        popup.filter_commands(event.text_area.text)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id != "slash-popup":
+            return
+        cmd = str(event.option.id or "")
+        popup = self.query_one("#slash-popup", SlashPopup)
+        popup.dismiss()
+        inp = self.query_one("#prompt-input", PromptInput)
+        inp.text = ""
+        if cmd:
+            self._handle_user_submission(cmd)
+
+    def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
+        self._handle_user_submission(event.text)
+
+    def action_run_slash(self, cmd: str) -> None:
+        self._handle_user_submission(cmd)
+
+    def _handle_user_submission(self, text: str) -> None:
+        if text.strip() == "/compact":
+            self._enter_chat_mode()
+            self._run_compact()
+            return
+
+        if text.startswith("/"):
+            result = handle_command(text, self.session_id, self.messages, self.agent, self.store)
+            if result.handled:
+                self.session_id = result.session_id
+                if result.messages is not None:
+                    self.messages = result.messages
+                if result.should_exit:
+                    self.exit()
+                    return
+
+                cmd_name = text.strip().split()[0]
+                if cmd_name in ("/new", "/clear"):
+                    self.query_one("#chat-scroll", VerticalScroll).remove_children()
+                    self.screen.remove_class("in-chat")
+                    return
+                if cmd_name in ("/resume", "/rewind"):
+                    self._render_loaded_session()
+                else:
+                    self._enter_chat_mode()
+
+                if result.output:
+                    self._append_note(result.output)
+                return
+
+        self._enter_chat_mode()
+        self._append_to_chat(UserMessage(text))
+        self.messages.append({"role": "user", "content": text})
+        self._run_agent_turn()
+
+    @work(thread=True, exclusive=True)
+    def _run_agent_turn(self) -> None:
+        try:
+            self.agent.run_turn(self.messages)
+            self.store.save(self.session_id, self.messages, self.config.model)
+        except Exception as e:
+            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
+
+    @work(thread=True, exclusive=True)
+    def _run_compact(self) -> None:
+        try:
+            result = handle_command(
+                "/compact",
+                self.session_id,
+                self.messages,
+                self.agent,
+                self.store,
+            )
+            if result.messages is not None:
+                self.messages = result.messages
+            if result.output:
+                self.call_from_thread(self._append_note, result.output)
+        except Exception as e:
+            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
+
+    def _on_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if threading.get_ident() == self._thread_id:
+            self._handle_agent_event(event_type, data)
+        else:
+            self.call_from_thread(self._handle_agent_event, event_type, data)
+
+    def _handle_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+
+        if event_type == "thinking":
+            existing = scroll.query("#thinking-indicator")
+            if not existing:
+                ind = Static("[dim]Thinking...[/dim]", id="thinking-indicator")
+                ind.styles.display = "block"
+                self._append_to_chat(ind)
+            return
+
+        for ind in scroll.query("#thinking-indicator"):
+            ind.remove()
+
+        if event_type == "tool_call":
+            name = data.get("name", "")
+            if name == "write_todos":
+                return
+            title = _format_tool_title(name, data.get("arguments", {}))
+            card = ToolCard(title=title)
+            self._pending_tools.append(card)
+            self._append_to_chat(card)
+        elif event_type == "tool_result":
+            name = data.get("name", "")
+            if name == "write_todos":
+                return
+            output = data.get("result", "")
+            if len(output) > 2000:
+                output = output[:2000] + f"\n... ({len(output) - 2000} more chars)"
+            if self._pending_tools:
+                card = self._pending_tools.pop(0)
+                card.set_output(output)
+            else:
+                self._append_to_chat(ToolCard(title=name, output=output))
+        elif event_type == "todos_updated":
+            items = data.get("items", [])
+            done = sum(1 for t in items if t.status == "done")
+            icons = {
+                "done": "[green]✓[/green]",
+                "in_progress": "[yellow]▶[/yellow]",
+                "pending": "[dim]○[/dim]",
+            }
+            lines = [f"{icons.get(t.status, '○')} {t.content}" for t in items]
+            header = f"[bold]TODOs ({done}/{len(items)} done)[/bold]\n"
+            self._append_to_chat(Static(header + "\n".join(lines), classes="todo-card"))
+        elif event_type == "usage":
+            usage = data.get("usage")
+            if usage is not None:
+                self.query_one(StatusBar).update_usage(usage)
+        elif event_type == "assistant":
+            content = data.get("content", "")
+            self._append_to_chat(AssistantMessage(content, self.config.model))
+        elif event_type == "compacted":
+            before = data.get("before", 0)
+            after = data.get("after", 0)
+            self._append_note(f"Context compacted ({before} -> {after} messages)")
+        elif event_type == "subagent_start":
+            self._append_note("  ↳ [sub-agent] started")
+        elif event_type == "subagent_tool":
+            title = _format_tool_title(data.get("name", ""), data.get("arguments", {}))
+            self._append_note(f"  ↳ [sub-agent] {title}")
+        elif event_type == "subagent_done":
+            self._append_note("  ↳ [sub-agent] finished")
+        elif event_type == "error":
+            self._append_note(f"[red]Error: {data.get('error', '')}[/red]")
+
+    def _approval_bridge(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
+        done = threading.Event()
+        result = ["no"]
+
+        def _on_dismiss(choice: str | None) -> None:
+            result[0] = choice or "no"
+            done.set()
+
+        self.call_from_thread(
+            self.push_screen,
+            ApprovalModal(tool_name, args, reason),
+            _on_dismiss,
+        )
+        done.wait()
+        return result[0]

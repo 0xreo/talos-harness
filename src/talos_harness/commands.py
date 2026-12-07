@@ -58,6 +58,13 @@ def handle_command(
         )
 
     if cmd == "/compact":
+        if len(messages) <= 2:
+            return CommandResult(
+                handled=True,
+                output="Nothing to compact yet.",
+                messages=messages,
+                session_id=session_id,
+            )
         new_msgs = agent.compact(messages)
         store.save(session_id, new_msgs, agent.config.model)
         return CommandResult(
