@@ -1,9 +1,13 @@
 from dataclasses import dataclass
 from typing import Any
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 from talos_harness.config import AgentConfig
+
+
+class ContextOverflowError(Exception):
+    pass
 
 
 @dataclass
@@ -38,7 +42,13 @@ def call_llm(
     if tools:
         kwargs["tools"] = tools
 
-    response = client.chat.completions.create(**kwargs)
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except BadRequestError as e:
+        msg = str(e).lower()
+        if any(k in msg for k in ("context length", "too many tokens", "maximum context")):
+            raise ContextOverflowError(str(e)) from e
+        raise
     message = response.choices[0].message
 
     usage_data = response.usage

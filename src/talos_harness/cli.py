@@ -110,6 +110,17 @@ def create_event_handler(console: Console):
             lines = [f"{icons.get(t.status, '○')} {t.content}" for t in items]
             title = f"TODOs ({done}/{len(items)} done)"
             console.print(Panel("\n".join(lines), title=title, border_style="cyan", expand=False))
+        elif event_type == "compacted":
+            before = data.get("before", 0)
+            after = data.get("after", 0)
+            console.print(
+                Panel(
+                    f"{before} messages -> {after} messages",
+                    title="Context compacted",
+                    border_style="magenta",
+                    expand=False,
+                )
+            )
         elif event_type == "error":
             console.print(f"[red]Error: {data.get('error', '')}[/red]")
 

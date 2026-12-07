@@ -11,6 +11,8 @@ class AgentConfig:
     base_url: str
     model: str
     workspace_dir: Path = field(default_factory=Path.cwd)
+    context_window: int = 128_000
+    compact_threshold: float = 0.85
 
     @classmethod
     def from_env(cls, workspace_dir: Path | None = None) -> "AgentConfig":
@@ -25,10 +27,13 @@ class AgentConfig:
 
         base_url = os.getenv("LLM_BASE_URL", "")
         model = os.getenv("LLM_MODEL", "")
+        raw_ctx = os.getenv("LLM_CONTEXT_WINDOW")
+        context_window = int(raw_ctx) if raw_ctx else 128_000
 
         return cls(
             api_key=api_key,
             base_url=base_url,
             model=model,
             workspace_dir=workspace_dir or Path.cwd(),
+            context_window=context_window,
         )

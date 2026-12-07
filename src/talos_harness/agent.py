@@ -3,9 +3,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from talos_harness.compact import compact_messages
 from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager
-from talos_harness.llm import call_llm, create_client
+from talos_harness.history import ToolOutputSpiller, strip_old_tool_outputs
+from talos_harness.llm import ContextOverflowError, call_llm, create_client
 from talos_harness.permissions import PermissionManager
 from talos_harness.sandbox import detect_backend
 from talos_harness.skills import build_skills_prompt, discover_skills
@@ -78,74 +80,107 @@ class Agent:
         if self.on_event is not None:
             self.on_event(event_type, data)
 
+    def compact(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        before = len(messages)
+        new_messages, summary = compact_messages(self.client, self.config.model, messages)
+        self.context.reset()
+        self._emit("compacted", {
+            "before": before,
+            "after": len(new_messages),
+            "summary": summary,
+        })
+        return new_messages
+
     def run_turn(self, messages: list[dict[str, Any]], max_steps: int = 20) -> str:
-        for step in range(max_steps):
-            if self.check_steering is not None:
-                steered = self.check_steering()
-                if steered:
-                    messages.append({"role": "user", "content": steered})
-                    self._emit("steering", {"content": steered})
+        strip_old_tool_outputs(messages)
+        spiller = ToolOutputSpiller(self.config.workspace_dir / ".talos" / "tmp")
 
-            self._emit("thinking", {"step": step + 1})
-            reminder = self.context.build_reminder()
-            payload = messages + [reminder] if reminder else messages
-            message, usage = call_llm(
-                self.client,
-                self.config.model,
-                payload,
-                tools=self.tool_schemas,
-            )
-            self._emit("usage", {"usage": usage})
+        try:
+            for step in range(max_steps):
+                if self.check_steering is not None:
+                    steered = self.check_steering()
+                    if steered:
+                        messages.append({"role": "user", "content": steered})
+                        self._emit("steering", {"content": steered})
 
-            messages.append(message.model_dump(exclude_none=True))
-
-            if not message.tool_calls:
-                content = message.content or ""
-                self._emit("assistant", {"content": content})
-                return content
-
-            for tc in message.tool_calls:
-                name = tc.function.name
+                self._emit("thinking", {"step": step + 1})
+                reminder = self.context.build_reminder()
+                payload = messages + [reminder] if reminder else messages
                 try:
-                    args = json.loads(tc.function.arguments or "{}")
-                except json.JSONDecodeError as e:
-                    args = {}
-                    result = f"Error: invalid JSON arguments: {e}"
-                else:
-                    self._emit("tool_call", {"name": name, "arguments": args})
-                    tool = self.tools.get(name)
-                    if tool is None:
-                        result = f"Error: unknown tool '{name}'"
+                    message, usage = call_llm(
+                        self.client,
+                        self.config.model,
+                        payload,
+                        tools=self.tool_schemas,
+                    )
+                except ContextOverflowError:
+                    messages[:] = self.compact(messages)
+                    reminder = self.context.build_reminder()
+                    payload = messages + [reminder] if reminder else messages
+                    message, usage = call_llm(
+                        self.client,
+                        self.config.model,
+                        payload,
+                        tools=self.tool_schemas,
+                    )
+
+                self._emit("usage", {"usage": usage})
+
+                if usage.prompt_tokens >= self.config.context_window * self.config.compact_threshold:
+                    messages[:] = self.compact(messages)
+
+                messages.append(message.model_dump(exclude_none=True))
+
+                if not message.tool_calls:
+                    content = message.content or ""
+                    self._emit("assistant", {"content": content})
+                    return content
+
+                for tc in message.tool_calls:
+                    name = tc.function.name
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except json.JSONDecodeError as e:
+                        args = {}
+                        result = f"Error: invalid JSON arguments: {e}"
                     else:
-                        decision, reason = self.permissions.check(name, args)
-                        try:
-                            if decision == "deny":
-                                result = f"Permission denied: {reason}"
-                            elif decision == "ask":
-                                if self.approval_handler is None:
-                                    result = f"Permission denied (no approval handler configured): {reason}"
-                                else:
-                                    choice = self.approval_handler(name, args, reason)
-                                    if choice == "always":
-                                        key = name if name != "bash" else str(args.get("command", "")).strip()
-                                        self.permissions.allow_for_session(key)
-                                    if choice in ("yes", "always"):
-                                        result = tool.fn(**args)
+                        self._emit("tool_call", {"name": name, "arguments": args})
+                        tool = self.tools.get(name)
+                        if tool is None:
+                            result = f"Error: unknown tool '{name}'"
+                        else:
+                            decision, reason = self.permissions.check(name, args)
+                            try:
+                                if decision == "deny":
+                                    result = f"Permission denied: {reason}"
+                                elif decision == "ask":
+                                    if self.approval_handler is None:
+                                        result = f"Permission denied (no approval handler configured): {reason}"
                                     else:
-                                        result = "User denied permission to run this tool."
-                            else:
-                                result = tool.fn(**args)
-                        except Exception as e:
-                            result = f"Error running tool '{name}': {e}"
+                                        choice = self.approval_handler(name, args, reason)
+                                        if choice == "always":
+                                            key = name if name != "bash" else str(args.get("command", "")).strip()
+                                            self.permissions.allow_for_session(key)
+                                        if choice in ("yes", "always"):
+                                            result = tool.fn(**args)
+                                        else:
+                                            result = "User denied permission to run this tool."
+                                else:
+                                    result = tool.fn(**args)
+                            except Exception as e:
+                                result = f"Error running tool '{name}': {e}"
 
-                self._emit("tool_result", {"name": name, "result": str(result)})
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": str(result),
-                })
+                    capped = spiller.cap(str(result), name)
+                    self._emit("tool_result", {"name": name, "result": capped})
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": capped,
+                    })
 
-        return "Error: max steps reached"
+            return "Error: max steps reached"
+        finally:
+            spiller.cleanup()
 
 
 if __name__ == "__main__":

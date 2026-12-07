@@ -11,6 +11,7 @@ COMMANDS: dict[str, str] = {
     "/resume": "Resume a session by ID",
     "/rewind": "Undo the last N turns",
     "/todos": "Show current TODO list",
+    "/compact": "Summarize older history to free context",
     "/help": "Show available commands",
     "/exit": "Quit",
 }
@@ -53,6 +54,16 @@ def handle_command(
             handled=True,
             output=formatted or "No active TODOs.",
             messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/compact":
+        new_msgs = agent.compact(messages)
+        store.save(session_id, new_msgs, agent.config.model)
+        return CommandResult(
+            handled=True,
+            output=f"Compacted context ({len(messages)} -> {len(new_msgs)} messages).",
+            messages=new_msgs,
             session_id=session_id,
         )
 
