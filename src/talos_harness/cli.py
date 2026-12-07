@@ -10,6 +10,7 @@ from rich.status import Status
 from talos_harness.agent import Agent
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
+from talos_harness.prompt import InputPrompt
 from talos_harness.session import SessionStore, new_session_id
 
 SYSTEM_PROMPT = "You are a helpful coding assistant."
@@ -82,9 +83,13 @@ def create_event_handler(console: Console):
         stop_spinner()
 
         if event_type == "tool_call":
+            if data.get("name") == "write_todos":
+                return
             args_str = _format_args(data.get("arguments", {}))
             console.print(f"[dim]> {data['name']}({args_str})[/dim]")
         elif event_type == "tool_result":
+            if data.get("name") == "write_todos":
+                return
             preview = _truncate_output(data.get("result", ""))
             console.print(Panel(preview, title=data["name"], border_style="dim"))
         elif event_type == "usage":
@@ -95,13 +100,16 @@ def create_event_handler(console: Console):
         elif event_type == "steering":
             console.print(f"[yellow][steering] {data.get('content', '')}[/yellow]")
         elif event_type == "todos_updated":
+            items = data.get("items", [])
+            done = sum(1 for t in items if t.status == "done")
             icons = {
                 "done": "[green]✓[/green]",
                 "in_progress": "[yellow]▶[/yellow]",
                 "pending": "[dim]○[/dim]",
             }
-            lines = [f"{icons.get(t.status, '○')} {t.content}" for t in data.get("items", [])]
-            console.print(Panel("\n".join(lines), title="TODOs", border_style="cyan", expand=False))
+            lines = [f"{icons.get(t.status, '○')} {t.content}" for t in items]
+            title = f"TODOs ({done}/{len(items)} done)"
+            console.print(Panel("\n".join(lines), title=title, border_style="cyan", expand=False))
         elif event_type == "error":
             console.print(f"[red]Error: {data.get('error', '')}[/red]")
 
@@ -154,9 +162,11 @@ def main() -> None:
         session_id = new_session_id()
         messages = [{"role": "system", "content": agent.system_prompt}]
 
+    prompt = InputPrompt()
+
     while True:
         try:
-            user_input = console.input("\n[bold cyan]You>[/bold cyan] ")
+            user_input = prompt.read_line()
         except (EOFError, KeyboardInterrupt):
             console.print("\n[dim]Bye.[/dim]")
             break

@@ -4,6 +4,17 @@ from typing import Any
 from talos_harness.agent import Agent
 from talos_harness.session import SessionStore, new_session_id, rewind
 
+COMMANDS: dict[str, str] = {
+    "/new": "Start a fresh session",
+    "/clear": "Start a fresh session",
+    "/sessions": "List saved sessions",
+    "/resume": "Resume a session by ID",
+    "/rewind": "Undo the last N turns",
+    "/todos": "Show current TODO list",
+    "/help": "Show available commands",
+    "/exit": "Quit",
+}
+
 
 @dataclass
 class CommandResult:
@@ -28,17 +39,19 @@ def handle_command(
     cmd, *args = stripped.split()
 
     if cmd == "/help":
-        help_text = (
-            "/help         Show available commands\n"
-            "/new, /clear  Start a fresh session\n"
-            "/sessions     List recent sessions\n"
-            "/resume <id>  Resume a saved session\n"
-            "/rewind [n]   Drop the last n user turns (default 1)\n"
-            "/exit, /quit  Exit the CLI"
-        )
+        help_text = "\n".join(f"{c:<12} {desc}" for c, desc in COMMANDS.items())
         return CommandResult(
             handled=True,
             output=help_text,
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/todos":
+        formatted = agent.todos.format_for_context()
+        return CommandResult(
+            handled=True,
+            output=formatted or "No active TODOs.",
             messages=messages,
             session_id=session_id,
         )
