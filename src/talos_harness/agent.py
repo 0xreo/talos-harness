@@ -11,8 +11,15 @@ from talos_harness.llm import ContextOverflowError, call_llm, create_client
 from talos_harness.permissions import PermissionManager
 from talos_harness.sandbox import detect_backend
 from talos_harness.skills import build_skills_prompt, discover_skills
+from talos_harness.subagent import run_subagent
 from talos_harness.todos import TodoManager
-from talos_harness.tools import Tool, create_default_tools, create_skill_tool, create_todo_tool
+from talos_harness.tools import (
+    Tool,
+    create_default_tools,
+    create_skill_tool,
+    create_task_tool,
+    create_todo_tool,
+)
 
 
 class Agent:
@@ -44,7 +51,10 @@ class Agent:
             "Use str_replace for targeted edits to existing files; "
             "use write_file only for new files or full rewrites. "
             "For multi-step tasks (3+ steps), use write_todos to plan your work first. "
-            "Keep at most one item in_progress at a time, and mark items done as soon as you finish them."
+            "Keep at most one item in_progress at a time, and mark items done as soon as you finish them. "
+            "For broad codebase exploration or multi-file research, use the task tool to delegate "
+            "to a sub-agent so you keep your own context clean. "
+            "Do not create a memory/ folder unless the user explicitly asks you to create such."
         )
         if extra_system_prompt:
             base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
@@ -74,6 +84,17 @@ class Agent:
             all_tools.append(create_skill_tool(self.skills))
 
         self.tools: dict[str, Tool] = {t.name: t for t in all_tools}
+        task_tool = create_task_tool(
+            lambda prompt: run_subagent(
+                prompt=prompt,
+                config=self.config,
+                parent_tools=self.tools,
+                permissions=self.permissions,
+                approval_handler=self.approval_handler,
+                on_event=self.on_event,
+            )
+        )
+        self.tools[task_tool.name] = task_tool
         self.tool_schemas = [t.to_openai_schema() for t in self.tools.values()]
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:

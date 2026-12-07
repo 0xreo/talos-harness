@@ -271,3 +271,28 @@ def create_todo_tool(
         },
         fn=_write_todos,
     )
+
+
+def create_task_tool(runner_fn: Callable[[str], str]) -> Tool:
+    return Tool(
+        name="task",
+        description=(
+            "Delegate a self-contained codebase exploration or research question "
+            "to an isolated read-only sub-agent. Returns only the final summary."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "The exploration or research task for the sub-agent.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Short 3-5 word label for the task.",
+                },
+            },
+            "required": ["prompt"],
+        },
+        fn=lambda prompt, description="": runner_fn(prompt),
+    )

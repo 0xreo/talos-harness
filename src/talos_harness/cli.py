@@ -121,6 +121,13 @@ def create_event_handler(console: Console):
                     expand=False,
                 )
             )
+        elif event_type == "subagent_start":
+            console.print("[dim]  ↳ [sub-agent] started[/dim]")
+        elif event_type == "subagent_tool":
+            args_str = _format_args(data.get("arguments", {}))
+            console.print(f"[dim]  ↳ [sub-agent] {data['name']}({args_str})[/dim]")
+        elif event_type == "subagent_done":
+            console.print("[dim]  ↳ [sub-agent] finished[/dim]")
         elif event_type == "error":
             console.print(f"[red]Error: {data.get('error', '')}[/red]")
 

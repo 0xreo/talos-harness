@@ -1,7 +1,7 @@
 import re
 from typing import Any
 
-SAFE_TOOLS = {"read_file", "read_skill", "write_todos", "write_file", "str_replace"}
+SAFE_TOOLS = {"read_file", "read_skill", "write_todos", "write_file", "str_replace", "task"}
 
 DENY_PATTERNS = [
     r"\brm\s+-rf\s+/(?:\s|$)",
