@@ -94,7 +94,15 @@ def create_event_handler(console: Console):
             console.print(Panel(preview, title=data["name"], border_style="dim"))
         elif event_type == "usage":
             console.print(f"[dim]{data['usage'].format_summary()}[/dim]")
+        elif event_type == "stream_start":
+            pass
+        elif event_type == "text_delta":
+            print(data["delta"], end="", flush=True)
+        elif event_type == "stream_end":
+            print()
         elif event_type == "assistant":
+            if data.get("streamed") is True:
+                return
             content = data.get("content", "")
             console.print(Panel(Markdown(content), title="Assistant", border_style="green"))
         elif event_type == "steering":

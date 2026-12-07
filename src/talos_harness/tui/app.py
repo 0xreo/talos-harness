@@ -6,7 +6,7 @@ from textual import work
 from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import OptionList, Static, TextArea
+from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from talos_harness.agent import Agent
 from talos_harness.commands import handle_command
@@ -58,6 +58,7 @@ class TalosApp(App):
             {"role": "system", "content": self.agent.system_prompt}
         ]
         self._pending_tools: list[ToolCard] = []
+        self._md_stream = None
 
     def compose(self) -> ComposeResult:
         short_ws = str(self.config.workspace_dir)
@@ -191,6 +192,8 @@ class TalosApp(App):
             self.store.save(self.session_id, self.messages, self.config.model)
         except Exception as e:
             self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
+        finally:
+            self.call_from_thread(self._stop_md_stream)
 
     @work(thread=True, exclusive=True)
     def _run_compact(self) -> None:
@@ -209,7 +212,35 @@ class TalosApp(App):
         except Exception as e:
             self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
 
+    async def _start_md_stream(self) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        for ind in scroll.query("#thinking-indicator"):
+            ind.remove()
+        md = Markdown("", classes="assistant-msg")
+        await scroll.mount(md)
+        self._md_stream = Markdown.get_stream(md)
+
+    async def _write_md_delta(self, delta: str) -> None:
+        if self._md_stream is not None:
+            await self._md_stream.write(delta)
+            self.query_one("#chat-scroll", VerticalScroll).scroll_end(animate=False)
+
+    async def _stop_md_stream(self) -> None:
+        if self._md_stream is not None:
+            await self._md_stream.stop()
+            self._md_stream = None
+
     def _on_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "stream_start":
+            self.call_from_thread(self._start_md_stream)
+            return
+        if event_type == "text_delta":
+            self.call_from_thread(self._write_md_delta, data["delta"])
+            return
+        if event_type == "stream_end":
+            self.call_from_thread(self._stop_md_stream)
+            return
+
         if threading.get_ident() == self._thread_id:
             self._handle_agent_event(event_type, data)
         else:
@@ -265,6 +296,8 @@ class TalosApp(App):
             if usage is not None:
                 self.query_one(StatusBar).update_usage(usage)
         elif event_type == "assistant":
+            if data.get("streamed") is True:
+                return
             content = data.get("content", "")
             self._append_to_chat(AssistantMessage(content, self.config.model))
         elif event_type == "compacted":

@@ -7,7 +7,7 @@ from talos_harness.compact import compact_messages
 from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager
 from talos_harness.history import ToolOutputSpiller, strip_old_tool_outputs
-from talos_harness.llm import ContextOverflowError, call_llm, create_client
+from talos_harness.llm import ContextOverflowError, call_llm_stream, create_client
 from talos_harness.permissions import PermissionManager
 from talos_harness.sandbox import detect_backend
 from talos_harness.skills import build_skills_prompt, discover_skills
@@ -125,42 +125,58 @@ class Agent:
                         self._emit("steering", {"content": steered})
 
                 self._emit("thinking", {"step": step + 1})
+                streamed_any = False
+
+                def handle_delta(text: str) -> None:
+                    nonlocal streamed_any
+                    if not streamed_any:
+                        streamed_any = True
+                        self._emit("stream_start", {})
+                    self._emit("text_delta", {"delta": text})
+
                 reminder = self.context.build_reminder()
                 payload = messages + [reminder] if reminder else messages
                 try:
-                    message, usage = call_llm(
+                    assistant_msg, usage = call_llm_stream(
                         self.client,
                         self.config.model,
                         payload,
                         tools=self.tool_schemas,
+                        on_delta=handle_delta,
                     )
                 except ContextOverflowError:
                     messages[:] = self.compact(messages)
                     reminder = self.context.build_reminder()
                     payload = messages + [reminder] if reminder else messages
-                    message, usage = call_llm(
+                    assistant_msg, usage = call_llm_stream(
                         self.client,
                         self.config.model,
                         payload,
                         tools=self.tool_schemas,
+                        on_delta=handle_delta,
                     )
+
+                if streamed_any:
+                    self._emit("stream_end", {"content": assistant_msg.get("content") or ""})
 
                 self._emit("usage", {"usage": usage})
 
                 if usage.prompt_tokens >= self.config.context_window * self.config.compact_threshold:
                     messages[:] = self.compact(messages)
 
-                messages.append(message.model_dump(exclude_none=True))
+                messages.append(assistant_msg)
 
-                if not message.tool_calls:
-                    content = message.content or ""
-                    self._emit("assistant", {"content": content})
+                tool_calls = assistant_msg.get("tool_calls") or []
+                if not tool_calls:
+                    content = assistant_msg.get("content") or ""
+                    self._emit("assistant", {"content": content, "streamed": streamed_any})
                     return content
 
-                for tc in message.tool_calls:
-                    name = tc.function.name
+                for tc in tool_calls:
+                    fn = tc["function"]
+                    name = fn["name"]
                     try:
-                        args = json.loads(tc.function.arguments or "{}")
+                        args = json.loads(fn.get("arguments") or "{}")
                     except json.JSONDecodeError as e:
                         args = {}
                         result = f"Error: invalid JSON arguments: {e}"
@@ -195,7 +211,7 @@ class Agent:
                     self._emit("tool_result", {"name": name, "result": capped})
                     messages.append({
                         "role": "tool",
-                        "tool_call_id": tc.id,
+                        "tool_call_id": tc["id"],
                         "content": capped,
                     })
 
