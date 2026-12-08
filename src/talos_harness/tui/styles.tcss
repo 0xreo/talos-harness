@@ -230,7 +230,6 @@ Screen.in-chat #landing-spacer {
 }
 
 #thinking-indicator {
-    display: none;
     color: #71717a;
     margin: 0 0 1 0;
     height: 1;

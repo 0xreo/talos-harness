@@ -30,6 +30,7 @@ from talos_harness.tui.widgets import (
     QuickActionsBox,
     SlashPopup,
     TelemetryCard,
+    ThinkingLoader,
     ToolCard,
     TopBar,
     UserMessage,
@@ -72,6 +73,7 @@ class TalosApp(App):
         ("ctrl+l", "run_slash('/clear')", "Clear chat"),
         ("ctrl+m", "select_model", "Select model"),
         ("ctrl+q", "quit", "Quit"),
+        ("escape", "interrupt_turn", "Interrupt"),
     ]
 
     def __init__(self, config: AgentConfig, resume_id: str | None = None) -> None:
@@ -214,6 +216,15 @@ class TalosApp(App):
 
         self.push_screen(CommandPaletteModal(), _on_cmd)
 
+    def action_interrupt_turn(self) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        loaders = list(scroll.query("#thinking-indicator"))
+        if loaders:
+            for ind in loaders:
+                ind.remove()
+            self.workers.cancel_group(self, "agent_turn")
+            self._append_note("[dim]Interrupted.[/dim]")
+
     def action_select_model(self) -> None:
         def _on_selected(choice: tuple[str, str] | None) -> None:
             if not choice:
@@ -307,7 +318,7 @@ class TalosApp(App):
     def _warm_model_cache(self) -> None:
         discover_all_connected_models()
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True, exclusive=True, group="agent_turn")
     def _run_agent_turn(self) -> None:
         try:
             if shutil.which("git") and self.checkpoints.is_safe_workspace():
@@ -386,9 +397,7 @@ class TalosApp(App):
         if event_type == "thinking":
             existing = scroll.query("#thinking-indicator")
             if not existing:
-                ind = Static("[dim]Thinking...[/dim]", id="thinking-indicator")
-                ind.styles.display = "block"
-                self._append_to_chat(ind)
+                self._append_to_chat(ThinkingLoader(id="thinking-indicator"))
             return
 
         for ind in scroll.query("#thinking-indicator"):

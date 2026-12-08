@@ -88,7 +88,7 @@ class TopBar(Vertical):
         self.shell_name = shell_name
         self.branch, _ = get_git_status_summary(workspace_dir)
         self.cached_tokens = 0
-        self.border_title = "TALOS v0.2.0"
+        self.border_title = "TALOS v0.2.1"
 
     def compose(self):
         with Horizontal(id="top-bar-row"):
@@ -99,7 +99,7 @@ class TopBar(Vertical):
         self.refresh_info()
 
     def refresh_info(self, in_chat: bool = False) -> None:
-        self.border_title = "TALOS CHAT v0.2.0" if in_chat else "TALOS v0.2.0"
+        self.border_title = "TALOS CHAT v0.2.1" if in_chat else "TALOS v0.2.1"
         left = self.query_one("#top-left", Static)
         right = self.query_one("#top-right", Static)
 
@@ -351,3 +351,43 @@ class TelemetryCard(Static):
 
         t.add_row("Flow:", "\n".join(breakdown), "", "")
         return t
+
+
+class ThinkingLoader(Static):
+    _WIDTH = 8
+    _TRAIL = ["#5b8af5", "#4768b8", "#2d406e", "#1e293b"]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__("", **kwargs)
+        self._pos = 0
+        self._dir = 1
+        self._timer = None
+
+    def on_mount(self) -> None:
+        self._render_frame()
+        self._timer = self.set_interval(0.08, self._tick)
+
+    def on_unmount(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+
+    def _tick(self) -> None:
+        self._pos += self._dir
+        if self._pos >= self._WIDTH - 1:
+            self._pos = self._WIDTH - 1
+            self._dir = -1
+        elif self._pos <= 0:
+            self._pos = 0
+            self._dir = 1
+        self._render_frame()
+
+    def _render_frame(self) -> None:
+        blocks: list[str] = []
+        for i in range(self._WIDTH):
+            dist = (self._pos - i) * self._dir
+            if 0 <= dist < len(self._TRAIL):
+                blocks.append(f"[{self._TRAIL[dist]}]■[/]")
+            else:
+                blocks.append("[#27272a]▪[/]")
+        bar = "".join(blocks)
+        self.update(f"  {bar}  [bold #e4e4e7]esc[/bold #e4e4e7] [dim]interrupt[/dim]")
