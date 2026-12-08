@@ -17,6 +17,7 @@ SUBAGENT_SYSTEM_PROMPT = (
     "Use read-only tools (glob, grep, read_file, bash) to thoroughly answer the prompt, "
     "then return a clear, structured summary with exact file paths and findings. "
     "Do not attempt to modify files."
+    "Be efficient: first use glob to find target files and grep to locate definitions. Never read entire files when read_file with offset/limit or grep will suffice. Summarize your findings as soon as you have the answer."
 )
 
 

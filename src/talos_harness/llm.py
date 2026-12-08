@@ -96,7 +96,9 @@ def call_llm_stream(
             raise
 
     content_parts: list[str] = []
-    tool_calls_acc: dict[int, dict[str, Any]] = {}
+    tool_calls_list: list[dict[str, Any]] = []
+    id_to_index: dict[str, int] = {}
+    current_idx: int = -1
     usage = UsageStats(prompt_tokens=0, completion_tokens=0, cached_tokens=0)
 
     for chunk in stream:
@@ -111,26 +113,59 @@ def call_llm_stream(
             if on_delta is not None:
                 on_delta(delta.content)
 
-        for tc_delta in delta.tool_calls or []:
-            idx = tc_delta.index
-            entry = tool_calls_acc.setdefault(
-                idx,
-                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-            )
-            if tc_delta.id:
-                entry["id"] += tc_delta.id
-            if tc_delta.function:
-                if tc_delta.function.name:
-                    entry["function"]["name"] += tc_delta.function.name
-                if tc_delta.function.arguments:
+        if delta.tool_calls:
+            for tc_delta in delta.tool_calls:
+                tc_id = tc_delta.id
+                explicit_idx = getattr(tc_delta, "index", None)
+
+                if explicit_idx is not None and explicit_idx != 0:
+                    target_idx = explicit_idx
+                elif tc_id and tc_id in id_to_index:
+                    target_idx = id_to_index[tc_id]
+                elif tc_id:
+                    target_idx = len(tool_calls_list)
+                    id_to_index[tc_id] = target_idx
+                elif explicit_idx is not None and explicit_idx == 0 and not tool_calls_list:
+                    target_idx = 0
+                elif current_idx >= 0:
+                    target_idx = current_idx
+                else:
+                    target_idx = 0
+
+                while len(tool_calls_list) <= target_idx:
+                    tool_calls_list.append({
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    })
+
+                current_idx = target_idx
+                entry = tool_calls_list[target_idx]
+
+                if tc_id and not entry["id"]:
+                    entry["id"] = tc_id
+                elif tc_id and entry["id"] != tc_id:
+                    entry["id"] = tc_id
+
+                if tc_delta.function and tc_delta.function.name:
+                    f_name = tc_delta.function.name
+                    if not entry["function"]["name"]:
+                        entry["function"]["name"] = f_name
+                    elif entry["function"]["name"] != f_name:
+                        if not entry["function"]["name"].endswith(f_name):
+                            entry["function"]["name"] += f_name
+
+                if tc_delta.function and tc_delta.function.arguments:
                     entry["function"]["arguments"] += tc_delta.function.arguments
+
+    assembled_tool_calls = [tc for tc in tool_calls_list if tc["function"]["name"]]
 
     assistant_msg: dict[str, Any] = {
         "role": "assistant",
         "content": "".join(content_parts) or None,
     }
-    if tool_calls_acc:
-        assistant_msg["tool_calls"] = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+    if assembled_tool_calls:
+        assistant_msg["tool_calls"] = assembled_tool_calls
 
     return assistant_msg, usage
 

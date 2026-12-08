@@ -14,6 +14,8 @@ COMMANDS: dict[str, str] = {
     "/diff": "Show file changes since session start",
     "/todos": "Show current TODO list",
     "/compact": "Summarize older history to free context",
+    "/models": "Switch model",
+    "/connect": "Connect a provider API key",
     "/help": "Show available commands",
     "/exit": "Quit",
 }

@@ -14,6 +14,7 @@ class AgentConfig:
     context_window: int = 128_000
     compact_threshold: float = 0.85
     shell: str = "auto"
+    provider: str = ""
 
     @classmethod
     def from_env(cls, workspace_dir: Path | None = None) -> "AgentConfig":

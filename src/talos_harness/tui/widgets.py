@@ -1,5 +1,6 @@
 from typing import Any
 
+from rich.table import Table
 from textual import events
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
@@ -211,3 +212,37 @@ class StatusBar(Horizontal):
         right.update(
             f"{usage.prompt_tokens:,} ({usage.cache_hit_rate:.0f}% cached)  v0.1.0"
         )
+
+
+class TelemetryCard(Static):
+    def __init__(self, data: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.tel = data["telemetry"]
+
+    def render(self) -> Table:
+        t = Table(box=None, padding=(0, 1), show_header=False)
+        t.add_column("Key", style="dim")
+        t.add_column("Val", style="bold")
+        t.add_column("Key2", style="dim")
+        t.add_column("Val2", style="bold")
+
+        t.add_row(
+            "Total Time:", f"{self.tel.total_time_s}s",
+            "Context (Tokens):", f"{self.tel.final_prompt_tokens:,} in",
+        )
+        t.add_row(
+            "LLM Wait:", f"{self.tel.llm_time_s}s ({self.tel.total_llm_calls} calls)",
+            "Tool Exec:", f"{self.tel.tool_time_s}s ({self.tel.total_tool_calls} calls)",
+        )
+
+        breakdown = []
+        for s in self.tel.steps:
+            tools_summary = ", ".join(f"{tool.name} ({tool.duration_ms}ms)" for tool in s.tools)
+            if not tools_summary:
+                tools_summary = "final response"
+            breakdown.append(
+                f"Step {s.step_idx}: LLM {s.llm_total_s}s (TTFT {s.llm_ttft_s}s) -> {tools_summary}"
+            )
+
+        t.add_row("Flow:", "\n".join(breakdown), "", "")
+        return t

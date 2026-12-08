@@ -13,8 +13,14 @@ from talos_harness.agent import Agent
 from talos_harness.checkpoints import CheckpointManager
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
+from talos_harness.providers import discover_all_connected_models, invalidate_model_cache
 from talos_harness.session import SessionStore, new_session_id
-from talos_harness.tui.modals import ApprovalModal
+from talos_harness.tui.modals import (
+    ApprovalModal,
+    ConnectKeyModal,
+    ModelSelectModal,
+    ProviderSelectModal,
+)
 from talos_harness.tui.widgets import (
     AssistantMessage,
     HeroLogo,
@@ -22,6 +28,7 @@ from talos_harness.tui.widgets import (
     PromptInput,
     SlashPopup,
     StatusBar,
+    TelemetryCard,
     ToolCard,
     UserMessage,
 )
@@ -59,6 +66,7 @@ class TalosApp(App):
 
     BINDINGS = [
         ("ctrl+l", "run_slash('/clear')", "Clear chat"),
+        ("ctrl+m", "select_model", "Select model"),
     ]
 
     def __init__(self, config: AgentConfig, resume_id: str | None = None) -> None:
@@ -109,6 +117,7 @@ class TalosApp(App):
 
     def on_mount(self) -> None:
         self.query_one("#prompt-input", PromptInput).focus()
+        self._warm_model_cache()
         if self.resume_id:
             try:
                 data = self.store.load(self.resume_id)
@@ -128,6 +137,8 @@ class TalosApp(App):
         yield SystemCommand("Rewind turn (/rewind)", "Undo the last user turn", lambda: self.action_run_slash("/rewind"))
         yield SystemCommand("Show diff (/diff)", "Show file changes since session start", lambda: self.action_run_slash("/diff"))
         yield SystemCommand("Show TODOs (/todos)", "Display current TODO list", lambda: self.action_run_slash("/todos"))
+        yield SystemCommand("Select model (/models)", "Switch active model", self.action_select_model)
+        yield SystemCommand("Connect provider (/connect)", "Add a provider API key", self.action_open_connect_provider)
 
     def _enter_chat_mode(self) -> None:
         if not self.screen.has_class("in-chat"):
@@ -176,7 +187,48 @@ class TalosApp(App):
     def action_run_slash(self, cmd: str) -> None:
         self._handle_user_submission(cmd)
 
+    def action_select_model(self) -> None:
+        def _on_selected(choice: tuple[str, str] | None) -> None:
+            if not choice:
+                return
+            p_id, m_id = choice
+            try:
+                self.agent.switch_model(p_id, m_id)
+            except ValueError as e:
+                self.notify(str(e), severity="error")
+                return
+            self.query_one("#prompt-footer", Static).update(
+                f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
+            )
+            self.notify(f"Switched model to {m_id}")
+
+        self.push_screen(ModelSelectModal(), _on_selected)
+
+    def action_open_connect_provider(self, reopen_models: bool = False) -> None:
+        def _on_provider(provider_id: str | None) -> None:
+            if not provider_id:
+                if reopen_models:
+                    self.action_select_model()
+                return
+
+            def _on_key(saved: bool | None) -> None:
+                if saved:
+                    invalidate_model_cache()
+                    self.notify(f"Connected {provider_id}")
+                if reopen_models or saved:
+                    self.action_select_model()
+
+            self.push_screen(ConnectKeyModal(provider_id), _on_key)
+
+        self.push_screen(ProviderSelectModal(), _on_provider)
+
     def _handle_user_submission(self, text: str) -> None:
+        if text.strip() == "/models":
+            self.action_select_model()
+            return
+        if text.strip() == "/connect":
+            self.action_open_connect_provider()
+            return
         if text.strip() == "/compact":
             self._enter_chat_mode()
             self._run_compact()
@@ -225,6 +277,10 @@ class TalosApp(App):
         self._append_to_chat(UserMessage(text))
         self.messages.append({"role": "user", "content": text})
         self._run_agent_turn()
+
+    @work(thread=True)
+    def _warm_model_cache(self) -> None:
+        discover_all_connected_models()
 
     @work(thread=True, exclusive=True)
     def _run_agent_turn(self) -> None:
@@ -326,13 +382,15 @@ class TalosApp(App):
             if len(output) > 2000:
                 output = output[:2000] + f"\n... ({len(output) - 2000} more chars)"
             tc_id = data.get("id", "")
+            dur_ms = data.get("duration_ms")
+            dur_suffix = f" [{dur_ms}ms]" if dur_ms is not None else ""
             card = self._tool_cards.pop(tc_id, None) if tc_id else None
             if card is not None:
                 card.set_output(output)
                 if card.title.startswith("⏳ "):
-                    card.title = "✓ " + card.title[2:]
+                    card.title = "✓ " + card.title[2:] + dur_suffix
             else:
-                self._append_to_chat(ToolCard(title=f"✓ {name}", output=output))
+                self._append_to_chat(ToolCard(title=f"✓ {name}{dur_suffix}", output=output))
         elif event_type == "todos_updated":
             items = data.get("items", [])
             done = sum(1 for t in items if t.status == "done")
@@ -364,6 +422,9 @@ class TalosApp(App):
             self._append_note(f"  ↳ [sub-agent] {title}")
         elif event_type == "subagent_done":
             self._append_note("  ↳ [sub-agent] finished")
+        elif event_type == "turn_telemetry":
+            scroll.mount(TelemetryCard(data, classes="telemetry-card"))
+            scroll.scroll_end(animate=False)
         elif event_type == "error":
             self._append_note(f"[red]Error: {data.get('error', '')}[/red]")
 

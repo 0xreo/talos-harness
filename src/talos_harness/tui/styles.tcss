@@ -166,6 +166,14 @@ Screen.in-chat #prompt-wrap {
     margin: 0 0 1 0;
 }
 
+.telemetry-card {
+    background: #121215;
+    border: round #27272a;
+    padding: 0 1;
+    margin: 1 0;
+    color: #a1a1aa;
+}
+
 .system-note {
     color: #71717a;
     margin: 0 0 1 1;

@@ -1,9 +1,32 @@
+import os
 from typing import Any
 
+from textual import events, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Static
+from textual.widgets import Button, Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
+
+from talos_harness.auth import is_provider_connected, save_credential
+from talos_harness.providers import (
+    PROVIDERS,
+    ModelSpec,
+    discover_all_connected_models,
+    get_cached_models,
+)
+
+
+def _move_option_highlight(opt_list: OptionList, delta: int) -> None:
+    count = opt_list.option_count
+    if count == 0:
+        return
+    idx = opt_list.highlighted if opt_list.highlighted is not None else -1
+    for _ in range(count):
+        idx = (idx + delta) % count
+        if not opt_list.get_option_at_index(idx).disabled:
+            opt_list.highlighted = idx
+            return
 
 
 class ApprovalModal(ModalScreen[str]):
@@ -36,3 +59,315 @@ class ApprovalModal(ModalScreen[str]):
 
     def action_choose(self, choice: str) -> None:
         self.dismiss(choice)
+
+
+class ConnectKeyModal(ModalScreen[bool]):
+    DEFAULT_CSS = """
+    ConnectKeyModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #connect-dialog {
+        width: 60;
+        height: auto;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2;
+    }
+    #connect-title {
+        text-style: bold;
+        color: #f4f4f5;
+        margin-bottom: 1;
+    }
+    #api-input {
+        background: #18181b;
+        border: solid #3f3f46;
+        margin-bottom: 1;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_false", "Cancel")]
+
+    def __init__(self, provider_id: str) -> None:
+        super().__init__()
+        self.provider = PROVIDERS[provider_id]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="connect-dialog"):
+            yield Label(f"Connect {self.provider.name}", id="connect-title")
+            yield Input(
+                placeholder=f"Paste {self.provider.name} API key...",
+                password=True,
+                id="api-input",
+            )
+            with Horizontal():
+                yield Button("Submit", variant="primary", id="submit-btn")
+                yield Button("Cancel", id="cancel-btn")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "submit-btn":
+            val = self.query_one("#api-input", Input).value.strip()
+            if val:
+                save_credential(self.provider.id, val)
+                self.dismiss(True)
+                return
+        self.dismiss(False)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        val = event.value.strip()
+        if val:
+            save_credential(self.provider.id, val)
+            self.dismiss(True)
+
+    def action_dismiss_false(self) -> None:
+        self.dismiss(False)
+
+
+class ProviderSelectModal(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    ProviderSelectModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #provider-box {
+        width: 64;
+        height: 18;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1;
+    }
+    #provider-list {
+        background: transparent;
+        height: 1fr;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "Close")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="provider-box"):
+            yield Label("[bold]Connect an integration[/bold]  [dim](esc)[/dim]")
+            yield Input(placeholder="Search providers...", id="provider-filter")
+            yield OptionList(id="provider-list")
+
+    def on_mount(self) -> None:
+        self._populate("")
+        self.query_one("#provider-filter", Input).focus()
+
+    def _populate(self, query: str) -> None:
+        opt_list = self.query_one("#provider-list", OptionList)
+        opt_list.clear_options()
+        q = query.lower()
+        for p in PROVIDERS.values():
+            if q and q not in p.name.lower() and q not in p.id.lower():
+                continue
+            status = "[green]Connected[/green]" if is_provider_connected(p.id) else "[dim]Not connected[/dim]"
+            opt_list.add_option(Option(f"{p.name:<28} {status}", id=p.id))
+        if opt_list.option_count > 0:
+            opt_list.highlighted = 0
+
+    def on_key(self, event: events.Key) -> None:
+        opt_list = self.query_one("#provider-list", OptionList)
+        if event.key == "down":
+            _move_option_highlight(opt_list, 1)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "up":
+            _move_option_highlight(opt_list, -1)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "enter" and self.focused and self.focused.id == "provider-filter":
+            if opt_list.highlighted is not None:
+                opt = opt_list.get_option_at_index(opt_list.highlighted)
+                if not opt.disabled and opt.id:
+                    self.dismiss(str(opt.id))
+                    event.prevent_default()
+                    event.stop()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "provider-filter":
+            self._populate(event.value)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id:
+            self.dismiss(str(event.option.id))
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class ModelSelectModal(ModalScreen[tuple[str, str] | None]):
+    DEFAULT_CSS = """
+    ModelSelectModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #model-box {
+        width: 76;
+        height: 24;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1;
+    }
+    #model-list {
+        background: transparent;
+        height: 1fr;
+    }
+    #meta-footer {
+        color: #71717a;
+        height: 1;
+        margin-top: 1;
+    }
+    """
+
+    BINDINGS = [
+        ("ctrl+a", "connect", "Connect Provider"),
+        ("escape", "dismiss_none", "Close"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.grouped_models: list[tuple[str, list[ModelSpec]]] = []
+        self.all_models: dict[str, ModelSpec] = {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="model-box"):
+            yield Label("[bold]Select Model[/bold]  [dim](ctrl+a to connect provider · esc to close)[/dim]")
+            yield Input(placeholder="Search models...", id="filter-input")
+            yield OptionList(id="model-list")
+            yield Static("[dim]Loading live models...[/dim]", id="meta-footer")
+
+    def on_mount(self) -> None:
+        self.query_one("#filter-input", Input).focus()
+        cached = get_cached_models()
+        if cached is not None:
+            self._apply_loaded_models(cached)
+        else:
+            self._load_models()
+
+    @work(thread=True, exclusive=True)
+    def _load_models(self) -> None:
+        grouped = discover_all_connected_models(force=True)
+        self.app.call_from_thread(self._apply_loaded_models, grouped)
+
+    def _apply_loaded_models(self, grouped: list[tuple[str, list[ModelSpec]]]) -> None:
+        self.grouped_models = grouped
+        self.all_models = {
+            f"{m.provider_id}:{m.id}": m
+            for _, models in grouped
+            for m in models
+        }
+        q = self.query_one("#filter-input", Input).value
+        self._populate_list(q)
+
+    def _populate_list(self, query: str = "") -> None:
+        opt_list = self.query_one("#model-list", OptionList)
+        opt_list.clear_options()
+        footer = self.query_one("#meta-footer", Static)
+        q = query.lower().strip()
+
+        if not self.grouped_models:
+            opt_list.add_option(
+                Option("[dim]No connected providers found. Press ctrl+a to connect one.[/dim]", disabled=True)
+            )
+            footer.update("[dim]ctrl+a to connect a provider[/dim]")
+            return
+
+        first_selectable: int | None = None
+        for provider_name, models in self.grouped_models:
+            matched = [
+                m for m in models
+                if not q or q in m.name.lower() or q in m.id.lower() or q in provider_name.lower()
+            ]
+            if not matched:
+                continue
+
+            opt_list.add_option(
+                Option(f"[bold #5b8af5]── {provider_name} ({len(matched)})[/bold #5b8af5]", disabled=True)
+            )
+            for m in matched:
+                idx = opt_list.option_count
+                if first_selectable is None:
+                    first_selectable = idx
+                meta_parts = []
+                if m.context_window:
+                    meta_parts.append(m.context_window)
+                if m.is_free:
+                    meta_parts.append("[green]Free[/green]")
+                meta_str = " · ".join(meta_parts)
+                opt_list.add_option(
+                    Option(f"  {m.name:<38} [dim]{meta_str}[/dim]", id=f"{m.provider_id}:{m.id}")
+                )
+
+        if first_selectable is not None:
+            opt_list.highlighted = first_selectable
+            self._update_footer_for_index(first_selectable)
+        else:
+            opt_list.add_option(Option("[dim]No matching models[/dim]", disabled=True))
+            footer.update("")
+
+    def _update_footer_for_index(self, index: int | None) -> None:
+        if index is None:
+            return
+        opt_list = self.query_one("#model-list", OptionList)
+        opt = opt_list.get_option_at_index(index)
+        if not opt.id:
+            return
+        spec = self.all_models.get(str(opt.id))
+        if not spec:
+            return
+        parts = [spec.id]
+        if spec.context_window:
+            parts.append(spec.context_window)
+        if spec.capabilities:
+            parts.append(", ".join(spec.capabilities))
+        self.query_one("#meta-footer", Static).update(f"[dim]{' · '.join(parts)}[/dim]")
+
+    def on_key(self, event: events.Key) -> None:
+        opt_list = self.query_one("#model-list", OptionList)
+        if event.key == "down":
+            _move_option_highlight(opt_list, 1)
+            self._update_footer_for_index(opt_list.highlighted)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "up":
+            _move_option_highlight(opt_list, -1)
+            self._update_footer_for_index(opt_list.highlighted)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "enter" and self.focused and self.focused.id == "filter-input":
+            if opt_list.highlighted is not None:
+                opt = opt_list.get_option_at_index(opt_list.highlighted)
+                if not opt.disabled and opt.id:
+                    p_id, m_id = str(opt.id).split(":", 1)
+                    self.dismiss((p_id, m_id))
+                    event.prevent_default()
+                    event.stop()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "filter-input":
+            self._populate_list(event.value)
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if not event.option.id:
+            return
+        spec = self.all_models.get(str(event.option.id))
+        if spec:
+            parts = [spec.id]
+            if spec.context_window:
+                parts.append(spec.context_window)
+            if spec.capabilities:
+                parts.append(", ".join(spec.capabilities))
+            self.query_one("#meta-footer", Static).update(f"[dim]{' · '.join(parts)}[/dim]")
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id:
+            p_id, m_id = str(event.option.id).split(":", 1)
+            self.dismiss((p_id, m_id))
+
+    def action_connect(self) -> None:
+        self.dismiss(None)
+        self.app.action_open_connect_provider(reopen_models=True)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
