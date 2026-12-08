@@ -88,7 +88,7 @@ class TopBar(Vertical):
         self.shell_name = shell_name
         self.branch, _ = get_git_status_summary(workspace_dir)
         self.cached_tokens = 0
-        self.border_title = "TALOS v0.2.1"
+        self.border_title = "TALOS v0.2.2"
 
     def compose(self):
         with Horizontal(id="top-bar-row"):
@@ -99,7 +99,7 @@ class TopBar(Vertical):
         self.refresh_info()
 
     def refresh_info(self, in_chat: bool = False) -> None:
-        self.border_title = "TALOS CHAT v0.2.1" if in_chat else "TALOS v0.2.1"
+        self.border_title = "TALOS CHAT v0.2.2" if in_chat else "TALOS v0.2.2"
         left = self.query_one("#top-left", Static)
         right = self.query_one("#top-right", Static)
 

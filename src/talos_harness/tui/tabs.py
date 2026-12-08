@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from textual.app import ComposeResult
+from textual.containers import Horizontal
+from textual.message import Message
+from textual.widgets import Static
+
+
+class TabItem(Static):
+    class Selected(Message):
+        def __init__(self, session_id: str) -> None:
+            super().__init__()
+            self.session_id = session_id
+
+    class Closed(Message):
+        def __init__(self, session_id: str) -> None:
+            super().__init__()
+            self.session_id = session_id
+
+    def __init__(self, session_id: str, title: str = "New Session") -> None:
+        super().__init__(classes="tab-item")
+        self.session_id = session_id
+        self.tab_title = title
+
+    def render(self) -> str:
+        return f" {self.tab_title} [dim]✕[/dim] "
+
+    def on_click(self, event) -> None:
+        if event.x >= self.size.width - 3:
+            event.stop()
+            self.post_message(self.Closed(self.session_id))
+        else:
+            self.post_message(self.Selected(self.session_id))
+
+    def update_title(self, new_title: str) -> None:
+        self.tab_title = new_title[:18]
+        self.refresh()
+
+
+class SessionTabBar(Horizontal):
+    class NewTabRequested(Message):
+        pass
+
+    def compose(self) -> ComposeResult:
+        yield Horizontal(id="tabs-scroll-area")
+        yield Static("+", id="tab-add-btn", classes="tab-btn")
+
+    def on_click(self, event) -> None:
+        if getattr(event.widget, "id", None) == "tab-add-btn":
+            self.post_message(self.NewTabRequested())
+
+    def add_tab(self, session_id: str, title: str = "New Session") -> TabItem:
+        scroll_area = self.query_one("#tabs-scroll-area", Horizontal)
+        tab = TabItem(session_id=session_id, title=title)
+        scroll_area.mount(tab)
+        return tab
+
+    def set_active(self, session_id: str) -> None:
+        for tab in self.query(TabItem):
+            if tab.session_id == session_id:
+                tab.add_class("-active")
+            else:
+                tab.remove_class("-active")
+
+    def remove_tab(self, session_id: str) -> None:
+        for tab in self.query(TabItem):
+            if tab.session_id == session_id:
+                tab.remove()
+                break

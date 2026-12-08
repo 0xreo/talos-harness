@@ -4,6 +4,49 @@ Screen {
     layout: vertical;
 }
 
+SessionTabBar {
+    dock: top;
+    height: 1;
+    background: #0b0b0c;
+    padding: 0 1;
+}
+
+#tabs-scroll-area {
+    width: 1fr;
+    height: 1;
+}
+
+.tab-item {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    color: #71717a;
+    background: transparent;
+}
+
+.tab-item:hover {
+    color: #d4d4d8;
+    background: #141416;
+}
+
+.tab-item.-active {
+    color: #ffffff;
+    text-style: bold;
+    background: #1f1f23;
+}
+
+#tab-add-btn {
+    width: 3;
+    height: 1;
+    color: #71717a;
+    text-align: center;
+}
+
+#tab-add-btn:hover {
+    color: #ffffff;
+    background: #27272a;
+}
+
 #top-bar {
     height: auto;
     width: 100%;
@@ -42,7 +85,7 @@ Screen {
     height: auto;
     content-align: center middle;
     text-align: center;
-    margin: 3 0 1 0;
+    margin: 1 0 1 0;
 }
 
 Screen.in-chat #hero {
@@ -76,19 +119,24 @@ Screen.in-chat #quick-actions {
     display: none;
 }
 
-#chat-scroll {
+#session-switcher {
     display: none;
     height: 1fr;
     width: 100%;
     border: round #3f3f46;
     border-title-color: #e4e4e7;
     border-title-style: bold;
-    padding: 1 2;
-    scrollbar-size: 1 1;
 }
 
-Screen.in-chat #chat-scroll {
+Screen.in-chat #session-switcher {
     display: block;
+}
+
+.chat-scroll-pane {
+    height: 1fr;
+    width: 100%;
+    padding: 1 2;
+    scrollbar-size: 1 1;
 }
 
 #landing-spacer {
