@@ -160,6 +160,20 @@ def make_approval_handler(stop_spinner):
     return prompt_approval
 
 
+def _print_exit_summary(session_id: str, messages: list[dict[str, Any]]) -> None:
+    from talos_harness.tui.widgets import HERO_ART
+
+    console.print()
+    console.print(HERO_ART)
+    user_msgs = [m for m in messages if m.get("role") == "user"]
+    if user_msgs:
+        preview = str(user_msgs[0].get("content", "")).splitlines()[0][:56]
+        console.print()
+        console.print(f"  [dim]Session [/dim]  {preview}")
+        console.print(f"  [dim]Continue[/dim]  talos -r {session_id}")
+    console.print()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="talos_harness CLI")
     parser.add_argument("-r", "--resume", help="Resume an existing session by ID")
@@ -176,7 +190,9 @@ def main() -> None:
     if not args.plain:
         from talos_harness.tui import TalosApp
 
-        TalosApp(config, resume_id=args.resume).run()
+        app = TalosApp(config, resume_id=args.resume)
+        app.run()
+        _print_exit_summary(app.session_id, app.messages)
         return
 
     on_event, stop_spinner = create_event_handler(console)
@@ -233,9 +249,10 @@ def main() -> None:
                 break
             continue
 
-        if shutil.which("git"):
+        if shutil.which("git") and checkpoints.is_safe_workspace():
             sha = checkpoints.snapshot()
-            turn_checkpoints.append({"tree_sha": sha})
+            if sha:
+                turn_checkpoints.append({"tree_sha": sha})
 
         messages.append({"role": "user", "content": user_input})
         try:

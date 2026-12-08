@@ -53,7 +53,14 @@ class CheckpointManager:
         if ".talos/" not in existing:
             exclude_file.write_text(existing + "\n" + EXCLUDE_PATTERNS, encoding="utf-8")
 
+    def is_safe_workspace(self) -> bool:
+        home = Path.home().resolve()
+        root = Path(self.workspace_dir.anchor)
+        return self.workspace_dir != home and self.workspace_dir != root
+
     def snapshot(self) -> str:
+        if not self.is_safe_workspace():
+            return ""
         self.ensure_init()
         self._git("add", "-A")
         return self._git("write-tree").stdout.strip()

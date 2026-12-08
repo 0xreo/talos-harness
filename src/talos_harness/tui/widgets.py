@@ -1,3 +1,7 @@
+import random
+import subprocess
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from rich.table import Table
@@ -11,24 +15,148 @@ from talos_harness.commands import COMMANDS
 from talos_harness.llm import UsageStats
 
 HERO_ART = (
-    "[#71717a]"
-    "████████╗ █████╗ ██╗      [/#71717a][bold #ffffff]██████╗ ███████╗[/bold #ffffff]\n"
-    "[#71717a]"
-    "╚══██╔══╝██╔══██╗██║      [/#71717a][bold #ffffff]██╔═══██╗██╔════╝[/bold #ffffff]\n"
-    "[#71717a]"
-    "   ██║   ███████║██║      [/#71717a][bold #ffffff]██║   ██║███████╗[/bold #ffffff]\n"
-    "[#71717a]"
-    "   ██║   ██╔══██║██║      [/#71717a][bold #ffffff]██║   ██║╚════██║[/bold #ffffff]\n"
-    "[#71717a]"
-    "   ██║   ██║  ██║███████╗ [/#71717a][bold #ffffff]╚██████╔╝███████║[/bold #ffffff]\n"
-    "[#71717a]"
-    "   ╚═╝   ╚═╝  ╚═╝╚══════╝ [/#71717a][bold #ffffff] ╚═════╝ ╚══════╝[/bold #ffffff]"
+    "[#a1a1aa]"
+    "████████╗ █████╗ ██╗      [/#a1a1aa][bold #ffffff]██████╗ ███████╗[/bold #ffffff]\n"
+    "[#a1a1aa]"
+    "╚══██╔══╝██╔══██╗██║      [/#a1a1aa][bold #ffffff]██╔═══██╗██╔════╝[/bold #ffffff]\n"
+    "[#a1a1aa]"
+    "   ██║   ███████║██║      [/#a1a1aa][bold #ffffff]██║   ██║███████╗[/bold #ffffff]\n"
+    "[#a1a1aa]"
+    "   ██║   ██╔══██║██║      [/#a1a1aa][bold #ffffff]██║   ██║╚════██║[/bold #ffffff]\n"
+    "[#a1a1aa]"
+    "   ██║   ██║  ██║███████╗ [/#a1a1aa][bold #ffffff]╚██████╔╝███████║[/bold #ffffff]\n"
+    "[#a1a1aa]"
+    "   ╚═╝   ╚═╝  ╚═╝╚══════╝ [/#a1a1aa][bold #ffffff] ╚═════╝ ╚══════╝[/bold #ffffff]"
 )
+
+QUICK_ACTIONS: list[tuple[str, str]] = [
+    ("Check project status", "Inspect git status and summarize the current repository state."),
+    ("Run tests", "Run the project test suite and report any failing assertions."),
+    ("Code review", "Analyze recent git diffs and branch changes for potential issues."),
+    ("Explore codebase", "Map out the repository architecture, modules, and key entry points."),
+    ("Find TODOs", "Search the codebase for TODO and FIXME comments and list them by file."),
+    ("Check dependencies", "Inspect project dependencies and check for outdated or unused packages."),
+    ("Security audit", "Scan the codebase for hardcoded secrets, unsafe shell calls, or path issues."),
+    ("Summarize git log", "Summarize the last 10 git commits and recent development focus."),
+    ("Explain entry points", "Trace the main CLI and application entry points and execution flow."),
+    ("Check error handling", "Review key modules for swallowed exceptions or missing error handling."),
+    ("Refactor candidates", "Identify long functions or duplicated logic that could be simplified."),
+    ("Inspect config & env", "Review configuration loading, environment variables, and defaults."),
+]
+
+
+def get_git_status_summary(workspace_dir: Path) -> tuple[str, str]:
+    try:
+        branch_res = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=workspace_dir,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if branch_res.returncode != 0:
+            return "none", ""
+        branch = branch_res.stdout.strip() or "HEAD"
+        dirty_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=workspace_dir,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        state = "dirty" if dirty_res.stdout.strip() else "clean"
+        return branch, state
+    except Exception:
+        return "none", ""
+
+
+class TopBar(Vertical):
+    def __init__(
+        self,
+        workspace_dir: Path,
+        model: str,
+        skill_count: int,
+        sandbox_backend: str,
+        shell_name: str,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(id="top-bar", **kwargs)
+        self.workspace_dir = workspace_dir
+        self.model = model
+        self.skill_count = skill_count
+        self.sandbox_backend = sandbox_backend
+        self.shell_name = shell_name
+        self.branch, _ = get_git_status_summary(workspace_dir)
+        self.cached_tokens = 0
+        self.border_title = "TALOS v0.2.0"
+
+    def compose(self):
+        with Horizontal(id="top-bar-row"):
+            yield Static("", id="top-left")
+            yield Static("", id="top-right")
+
+    def on_mount(self) -> None:
+        self.refresh_info()
+
+    def refresh_info(self, in_chat: bool = False) -> None:
+        self.border_title = "TALOS CHAT v0.2.0" if in_chat else "TALOS v0.2.0"
+        left = self.query_one("#top-left", Static)
+        right = self.query_one("#top-right", Static)
+
+        branch_txt = f"[Branch: {self.branch}]" if self.branch != "none" else "[No git]"
+        cache_txt = f" [green][{self.cached_tokens:,} tokens cached][/green]" if self.cached_tokens else ""
+        left.update(f"{branch_txt} [{self.skill_count} skills · active]{cache_txt}")
+        right.update(f"[{self.sandbox_backend} · {self.shell_name}] [{self.model}]")
+
+    def update_model(self, model: str, in_chat: bool = False) -> None:
+        self.model = model
+        self.refresh_info(in_chat=in_chat)
+
+    def update_usage(self, usage: UsageStats, in_chat: bool = False) -> None:
+        self.cached_tokens = usage.cached_tokens
+        self.refresh_info(in_chat=in_chat)
 
 
 class HeroLogo(Static):
+    def __init__(self, workspace_dir: Path, **kwargs: Any) -> None:
+        branch, _ = get_git_status_summary(workspace_dir)
+        git_txt = f" (git: {branch})" if branch != "none" else ""
+        content = f"{HERO_ART}\n\n[dim]Connected to {workspace_dir}{git_txt}[/dim]"
+        super().__init__(content, **kwargs)
+
+
+class QuickActionsBox(Vertical):
+    class Triggered(Message):
+        def __init__(self, prompt: str) -> None:
+            self.prompt = prompt
+            super().__init__()
+
     def __init__(self, **kwargs: Any) -> None:
-        super().__init__(HERO_ART, **kwargs)
+        super().__init__(id="quick-actions", **kwargs)
+        self.border_title = "QUICK ACTIONS"
+        self._current: dict[str, str] = {}
+
+    def compose(self):
+        yield OptionList(id="quick-actions-list")
+
+    def on_mount(self) -> None:
+        self.refresh_actions()
+
+    def refresh_actions(self) -> None:
+        opt_list = self.query_one("#quick-actions-list", OptionList)
+        opt_list.clear_options()
+        self._current.clear()
+        chosen = random.sample(QUICK_ACTIONS, min(5, len(QUICK_ACTIONS)))
+        for idx, (label, prompt) in enumerate(chosen, start=1):
+            key = str(idx)
+            self._current[key] = prompt
+            opt_list.add_option(Option(f"[{key}] {label:<22} : [dim]{prompt}[/dim]", id=key))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        choice_id = str(event.option.id or "")
+        prompt = self._current.get(choice_id)
+        if prompt:
+            self.post_message(self.Triggered(prompt))
 
 
 class SlashPopup(OptionList):
@@ -149,9 +277,13 @@ class PromptCard(Vertical):
     def __init__(self, model: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.model = model
+        self.border_title = "INPUT"
 
     def compose(self):
-        yield PromptInput(id="prompt-input")
+        with Horizontal(id="prompt-input-row"):
+            yield Static("> ", id="prompt-caret")
+            yield PromptInput(id="prompt-input")
+        yield Static("─" * 120, id="prompt-divider")
         yield Static(
             f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{self.model}[/bold #e4e4e7] [dim]talos[/dim]",
             id="prompt-footer",
@@ -160,7 +292,9 @@ class PromptCard(Vertical):
 
 class UserMessage(Static):
     def __init__(self, text: str, **kwargs: Any) -> None:
-        super().__init__(text, classes="user-msg", **kwargs)
+        ts = datetime.now().strftime("%H:%M:%S")
+        body = f"[bold #5b8af5]You[/bold #5b8af5] [dim]{ts}[/dim]\n{text}"
+        super().__init__(body, classes="user-msg", **kwargs)
 
 
 class AssistantMessage(Vertical):
@@ -170,11 +304,8 @@ class AssistantMessage(Vertical):
         self.model = model
 
     def compose(self):
+        yield Static(f"[dim]Talos · {self.model}[/dim]", classes="assistant-header")
         yield Markdown(self.content)
-        yield Static(
-            f"[bold #5b8af5]Build[/bold #5b8af5] · {self.model}",
-            classes="assistant-meta",
-        )
 
 
 class ToolCard(Collapsible):
@@ -184,40 +315,14 @@ class ToolCard(Collapsible):
 
     def set_output(self, output: str) -> None:
         self._body.update(output)
-
-
-class StatusBar(Horizontal):
-    def __init__(
-        self,
-        skill_count: int,
-        sandbox_backend: str,
-        shell_name: str = "",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(id="status-bar", **kwargs)
-        self.skill_count = skill_count
-        self.sandbox_backend = sandbox_backend
-        self.shell_name = shell_name
-
-    def compose(self):
-        shell_part = f" · {self.shell_name}" if self.shell_name else ""
-        yield Static(
-            f"[green]●[/green] {self.skill_count} skills · {self.sandbox_backend}{shell_part}",
-            id="status-left",
-        )
-        yield Static("v0.1.0", id="status-right")
-
-    def update_usage(self, usage: UsageStats) -> None:
-        right = self.query_one("#status-right", Static)
-        right.update(
-            f"{usage.prompt_tokens:,} ({usage.cache_hit_rate:.0f}% cached)  v0.1.0"
-        )
+        self.add_class("done")
 
 
 class TelemetryCard(Static):
     def __init__(self, data: dict[str, Any], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.tel = data["telemetry"]
+        self.border_title = "EXECUTION METRICS"
 
     def render(self) -> Table:
         t = Table(box=None, padding=(0, 1), show_header=False)

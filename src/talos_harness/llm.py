@@ -1,8 +1,9 @@
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from openai import BadRequestError, OpenAI
+from openai import APIStatusError, BadRequestError, OpenAI
 
 from talos_harness.config import AgentConfig
 
@@ -85,14 +86,21 @@ def call_llm_stream(
     if tools:
         kwargs["tools"] = tools
 
-    try:
-        stream = client.chat.completions.create(**kwargs)
-    except BadRequestError as e:
-        _check_overflow(e)
-        if "stream_options" in str(e).lower():
-            kwargs.pop("stream_options", None)
+    for attempt in range(2):
+        try:
             stream = client.chat.completions.create(**kwargs)
-        else:
+            break
+        except BadRequestError as e:
+            _check_overflow(e)
+            if "stream_options" in str(e).lower():
+                kwargs.pop("stream_options", None)
+                stream = client.chat.completions.create(**kwargs)
+                break
+            raise
+        except APIStatusError as e:
+            if e.status_code in (502, 503, 504) and attempt == 0:
+                time.sleep(1.5)
+                continue
             raise
 
     content_parts: list[str] = []

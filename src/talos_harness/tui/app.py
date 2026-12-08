@@ -5,7 +5,7 @@ from typing import Any
 
 from textual import work
 from textual.app import App, ComposeResult, SystemCommand
-from textual.containers import Center, Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
@@ -17,6 +17,7 @@ from talos_harness.providers import discover_all_connected_models, invalidate_mo
 from talos_harness.session import SessionStore, new_session_id
 from talos_harness.tui.modals import (
     ApprovalModal,
+    CommandPaletteModal,
     ConnectKeyModal,
     ModelSelectModal,
     ProviderSelectModal,
@@ -26,10 +27,11 @@ from talos_harness.tui.widgets import (
     HeroLogo,
     PromptCard,
     PromptInput,
+    QuickActionsBox,
     SlashPopup,
-    StatusBar,
     TelemetryCard,
     ToolCard,
+    TopBar,
     UserMessage,
 )
 
@@ -63,10 +65,13 @@ def _format_tool_title(name: str, args: dict[str, Any]) -> str:
 class TalosApp(App):
     TITLE = "Talos"
     CSS_PATH = "styles.tcss"
+    ENABLE_COMMAND_PALETTE = False
 
     BINDINGS = [
+        ("ctrl+p", "open_commands", "Commands"),
         ("ctrl+l", "run_slash('/clear')", "Clear chat"),
         ("ctrl+m", "select_model", "Select model"),
+        ("ctrl+q", "quit", "Quit"),
     ]
 
     def __init__(self, config: AgentConfig, resume_id: str | None = None) -> None:
@@ -89,30 +94,32 @@ class TalosApp(App):
         self._md_stream = None
 
     def compose(self) -> ComposeResult:
-        short_ws = str(self.config.workspace_dir)
-        home = str(Path.home())
-        if short_ws.startswith(home):
-            short_ws = "~" + short_ws[len(home):]
+        yield TopBar(
+            workspace_dir=self.config.workspace_dir,
+            model=self.config.model,
+            skill_count=len(self.agent.skills),
+            sandbox_backend=self.agent.sandbox_backend,
+            shell_name=self.agent.shell_info.name,
+        )
 
-        with Vertical(id="workspace"):
-            yield HeroLogo(id="hero")
-            yield VerticalScroll(id="chat-scroll")
-            with Center(id="prompt-center"):
-                with Vertical(id="prompt-wrap"):
-                    yield SlashPopup(id="slash-popup")
-                    yield PromptCard(self.config.model, id="prompt-card")
-                    with Horizontal(id="prompt-hints"):
-                        yield Static(short_ws, id="hint-left")
-                        yield Static(
-                            "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands   "
-                            "[bold #e4e4e7]ctrl+l[/bold #e4e4e7] clear",
-                            id="hint-right",
-                        )
+        with Vertical(id="main-pane"):
+            yield HeroLogo(self.config.workspace_dir, id="hero")
+            yield QuickActionsBox()
+            yield Vertical(id="landing-spacer")
+            chat_scroll = VerticalScroll(id="chat-scroll")
+            chat_scroll.border_title = "CONVERSATION STREAM"
+            yield chat_scroll
 
-        yield StatusBar(
-            len(self.agent.skills),
-            self.agent.sandbox_backend,
-            self.agent.shell_info.name,
+            with Vertical(id="prompt-wrap"):
+                yield SlashPopup(id="slash-popup")
+                yield PromptCard(self.config.model, id="prompt-card")
+
+        yield Static(
+            "[bold #e4e4e7][Ctrl+P][/bold #e4e4e7] Commands   "
+            "[bold #e4e4e7][Ctrl+M][/bold #e4e4e7] Models   "
+            "[bold #e4e4e7][Ctrl+L][/bold #e4e4e7] Clear   "
+            "[bold #e4e4e7][Ctrl+Q][/bold #e4e4e7] Quit",
+            id="footer-bar",
         )
 
     def on_mount(self) -> None:
@@ -143,6 +150,13 @@ class TalosApp(App):
     def _enter_chat_mode(self) -> None:
         if not self.screen.has_class("in-chat"):
             self.screen.add_class("in-chat")
+            self.query_one(TopBar).refresh_info(in_chat=True)
+
+    def _exit_chat_mode(self) -> None:
+        if self.screen.has_class("in-chat"):
+            self.screen.remove_class("in-chat")
+            self.query_one(TopBar).refresh_info(in_chat=False)
+            self.query_one(QuickActionsBox).refresh_actions()
 
     def _append_to_chat(self, widget) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -163,6 +177,12 @@ class TalosApp(App):
                 self._append_to_chat(UserMessage(content))
             elif role == "assistant" and content:
                 self._append_to_chat(AssistantMessage(content, self.config.model))
+
+    def on_quick_actions_box_triggered(self, event: QuickActionsBox.Triggered) -> None:
+        if not event.prompt:
+            self.query_one("#prompt-input", PromptInput).focus()
+            return
+        self._handle_user_submission(event.prompt)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if event.text_area.id != "prompt-input":
@@ -187,6 +207,13 @@ class TalosApp(App):
     def action_run_slash(self, cmd: str) -> None:
         self._handle_user_submission(cmd)
 
+    def action_open_commands(self) -> None:
+        def _on_cmd(cmd: str | None) -> None:
+            if cmd:
+                self._handle_user_submission(cmd)
+
+        self.push_screen(CommandPaletteModal(), _on_cmd)
+
     def action_select_model(self) -> None:
         def _on_selected(choice: tuple[str, str] | None) -> None:
             if not choice:
@@ -197,9 +224,11 @@ class TalosApp(App):
             except ValueError as e:
                 self.notify(str(e), severity="error")
                 return
+            in_chat = self.screen.has_class("in-chat")
             self.query_one("#prompt-footer", Static).update(
                 f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
             )
+            self.query_one(TopBar).update_model(m_id, in_chat=in_chat)
             self.notify(f"Switched model to {m_id}")
 
         self.push_screen(ModelSelectModal(), _on_selected)
@@ -258,7 +287,7 @@ class TalosApp(App):
                 if cmd_name in ("/new", "/clear"):
                     self._tool_cards.clear()
                     self.query_one("#chat-scroll", VerticalScroll).remove_children()
-                    self.screen.remove_class("in-chat")
+                    self._exit_chat_mode()
                     return
                 if cmd_name in ("/resume", "/rewind"):
                     self._render_loaded_session()
@@ -268,10 +297,6 @@ class TalosApp(App):
                 if result.output:
                     self._append_note(result.output)
                 return
-
-        if shutil.which("git"):
-            sha = self.checkpoints.snapshot()
-            self.turn_checkpoints.append({"tree_sha": sha})
 
         self._enter_chat_mode()
         self._append_to_chat(UserMessage(text))
@@ -285,6 +310,10 @@ class TalosApp(App):
     @work(thread=True, exclusive=True)
     def _run_agent_turn(self) -> None:
         try:
+            if shutil.which("git") and self.checkpoints.is_safe_workspace():
+                sha = self.checkpoints.snapshot()
+                if sha:
+                    self.turn_checkpoints.append({"tree_sha": sha})
             self.agent.run_turn(self.messages)
             self.store.save(
                 self.session_id,
@@ -320,6 +349,7 @@ class TalosApp(App):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         for ind in scroll.query("#thinking-indicator"):
             ind.remove()
+        await scroll.mount(Static(f"[dim]Talos · {self.config.model}[/dim]", classes="assistant-header"))
         md = Markdown("", classes="assistant-msg")
         await scroll.mount(md)
         self._md_stream = Markdown.get_stream(md)
@@ -405,7 +435,7 @@ class TalosApp(App):
         elif event_type == "usage":
             usage = data.get("usage")
             if usage is not None:
-                self.query_one(StatusBar).update_usage(usage)
+                self.query_one(TopBar).update_usage(usage, in_chat=self.screen.has_class("in-chat"))
         elif event_type == "assistant":
             if data.get("streamed") is True:
                 return

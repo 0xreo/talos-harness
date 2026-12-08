@@ -371,3 +371,152 @@ class ModelSelectModal(ModalScreen[tuple[str, str] | None]):
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)
+
+
+PALETTE_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
+    (
+        "Session",
+        [
+            ("New session", "/new", "/new"),
+            ("List sessions", "/sessions", "/sessions"),
+            ("Compact context", "/compact", "/compact"),
+            ("Rewind turn", "/rewind", "/rewind"),
+            ("Clear chat", "ctrl+l", "/clear"),
+        ],
+    ),
+    (
+        "Models & Providers",
+        [
+            ("Switch model", "ctrl+m", "/models"),
+            ("Connect provider", "/connect", "/connect"),
+        ],
+    ),
+    (
+        "Workspace",
+        [
+            ("Show diff", "/diff", "/diff"),
+            ("Show TODOs", "/todos", "/todos"),
+            ("Help", "/help", "/help"),
+            ("Quit", "ctrl+q", "/exit"),
+        ],
+    ),
+]
+
+
+class CommandPaletteModal(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    CommandPaletteModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #palette-box {
+        width: 72;
+        height: 22;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2;
+    }
+    #palette-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #palette-title {
+        width: 1fr;
+        text-style: bold;
+        color: #f4f4f5;
+    }
+    #palette-esc {
+        width: auto;
+        color: #71717a;
+    }
+    #palette-filter {
+        background: transparent;
+        border: none;
+        padding: 0;
+        margin-bottom: 1;
+        color: #f4f4f5;
+    }
+    #palette-filter:focus {
+        border: none;
+    }
+    #palette-list {
+        background: transparent;
+        border: none;
+        height: 1fr;
+        padding: 0;
+    }
+    #palette-list > .option-list--option-highlighted {
+        background: #263448;
+        color: #ffffff;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "Close")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="palette-box"):
+            with Horizontal(id="palette-header"):
+                yield Static("Commands", id="palette-title")
+                yield Static("esc", id="palette-esc")
+            yield Input(placeholder="Search commands", id="palette-filter")
+            yield OptionList(id="palette-list")
+
+    def on_mount(self) -> None:
+        self._populate("")
+        self.query_one("#palette-filter", Input).focus()
+
+    def _populate(self, query: str) -> None:
+        opt_list = self.query_one("#palette-list", OptionList)
+        opt_list.clear_options()
+        q = query.lower().strip()
+        first_selectable: int | None = None
+
+        for group_name, items in PALETTE_GROUPS:
+            matched = [
+                (label, hint, action)
+                for label, hint, action in items
+                if not q or q in label.lower() or q in hint.lower() or q in group_name.lower()
+            ]
+            if not matched:
+                continue
+
+            opt_list.add_option(Option(f"[bold #71717a]{group_name}[/bold #71717a]", disabled=True))
+            for label, hint, action in matched:
+                idx = opt_list.option_count
+                if first_selectable is None:
+                    first_selectable = idx
+                opt_list.add_option(Option(f"  {label:<44} [dim]{hint:>14}[/dim]", id=action))
+
+        if first_selectable is not None:
+            opt_list.highlighted = first_selectable
+        else:
+            opt_list.add_option(Option("[dim]No matching commands[/dim]", disabled=True))
+
+    def on_key(self, event: events.Key) -> None:
+        opt_list = self.query_one("#palette-list", OptionList)
+        if event.key == "down":
+            _move_option_highlight(opt_list, 1)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "up":
+            _move_option_highlight(opt_list, -1)
+            event.prevent_default()
+            event.stop()
+        elif event.key == "enter" and self.focused and self.focused.id == "palette-filter":
+            if opt_list.highlighted is not None:
+                opt = opt_list.get_option_at_index(opt_list.highlighted)
+                if not opt.disabled and opt.id:
+                    self.dismiss(str(opt.id))
+                    event.prevent_default()
+                    event.stop()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "palette-filter":
+            self._populate(event.value)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id:
+            self.dismiss(str(event.option.id))
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
