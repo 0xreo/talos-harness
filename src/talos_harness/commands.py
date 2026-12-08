@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from talos_harness.agent import Agent
+from talos_harness.checkpoints import CheckpointManager
 from talos_harness.session import SessionStore, new_session_id, rewind
 
 COMMANDS: dict[str, str] = {
@@ -9,7 +10,8 @@ COMMANDS: dict[str, str] = {
     "/clear": "Start a fresh session",
     "/sessions": "List saved sessions",
     "/resume": "Resume a session by ID",
-    "/rewind": "Undo the last N turns",
+    "/rewind": "Undo the last N turns (and disk edits)",
+    "/diff": "Show file changes since session start",
     "/todos": "Show current TODO list",
     "/compact": "Summarize older history to free context",
     "/help": "Show available commands",
@@ -23,6 +25,7 @@ class CommandResult:
     output: str = ""
     messages: list[dict[str, Any]] | None = None
     session_id: str = ""
+    checkpoints: list[dict[str, Any]] | None = None
     should_exit: bool = False
 
 
@@ -32,6 +35,8 @@ def handle_command(
     messages: list[dict[str, Any]],
     agent: Agent,
     store: SessionStore,
+    checkpoints: CheckpointManager | None = None,
+    turn_checkpoints: list[dict[str, Any]] | None = None,
 ) -> CommandResult:
     stripped = raw_input.strip()
     if not stripped.startswith("/"):
@@ -66,7 +71,7 @@ def handle_command(
                 session_id=session_id,
             )
         new_msgs = agent.compact(messages)
-        store.save(session_id, new_msgs, agent.config.model)
+        store.save(session_id, new_msgs, agent.config.model, checkpoints=turn_checkpoints)
         return CommandResult(
             handled=True,
             output=f"Compacted context ({len(messages)} -> {len(new_msgs)} messages).",
@@ -82,6 +87,7 @@ def handle_command(
             output="Started a new session.",
             messages=[messages[0]],
             session_id=new_session_id(),
+            checkpoints=[],
         )
 
     if cmd == "/sessions":
@@ -127,27 +133,67 @@ def handle_command(
             output=f"Resumed session {data['id']}.",
             messages=data["messages"],
             session_id=data["id"],
+            checkpoints=data.get("checkpoints", []),
         )
 
     if cmd == "/rewind":
         steps = 1
-        if args:
-            try:
-                steps = int(args[0])
-            except ValueError:
-                return CommandResult(
-                    handled=True,
-                    output="Usage: /rewind [n]",
-                    messages=messages,
-                    session_id=session_id,
-                )
-        updated = rewind(messages, steps=steps)
-        store.save(session_id, updated, agent.config.model)
+        chat_only = False
+        for arg in args:
+            if arg == "--chat":
+                chat_only = True
+            else:
+                try:
+                    steps = int(arg)
+                except ValueError:
+                    return CommandResult(
+                        handled=True,
+                        output="Usage: /rewind [n] [--chat]",
+                        messages=messages,
+                        session_id=session_id,
+                    )
+
+        updated, new_ckpts, target_tree_sha = rewind(
+            messages, steps=steps, checkpoints=turn_checkpoints
+        )
+        store.save(session_id, updated, agent.config.model, checkpoints=new_ckpts)
         agent.context.reset()
+
+        if target_tree_sha and not chat_only and checkpoints is not None:
+            summary = checkpoints.restore(target_tree_sha)
+            lines = [f"Rewound {steps} turn(s) (chat + disk):"]
+            for p in summary["restored"]:
+                lines.append(f"  Restored: {p}")
+            for p in summary["deleted"]:
+                lines.append(f"  Removed:  {p}")
+            if not summary["restored"] and not summary["deleted"]:
+                lines.append("  No disk changes to revert.")
+            output = "\n".join(lines)
+        else:
+            mode = "chat only" if chat_only else "chat"
+            output = f"Rewound {steps} turn(s) ({mode})."
+
         return CommandResult(
             handled=True,
-            output=f"Rewound {steps} turn(s).",
+            output=output,
             messages=updated,
+            session_id=session_id,
+            checkpoints=new_ckpts,
+        )
+
+    if cmd == "/diff":
+        if checkpoints is None or not turn_checkpoints:
+            return CommandResult(
+                handled=True,
+                output="No checkpoints available yet.",
+                messages=messages,
+                session_id=session_id,
+            )
+        output = checkpoints.diff_stat(turn_checkpoints[0]["tree_sha"])
+        return CommandResult(
+            handled=True,
+            output=output,
+            messages=messages,
             session_id=session_id,
         )
 

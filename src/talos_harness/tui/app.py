@@ -1,3 +1,4 @@
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from textual.screen import Screen
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from talos_harness.agent import Agent
+from talos_harness.checkpoints import CheckpointManager
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
 from talos_harness.session import SessionStore, new_session_id
@@ -64,6 +66,8 @@ class TalosApp(App):
         self.config = config
         self.resume_id = resume_id
         self.store = SessionStore(config.workspace_dir / ".talos" / "sessions")
+        self.checkpoints = CheckpointManager(config.workspace_dir)
+        self.turn_checkpoints: list[dict[str, Any]] = []
         self.agent = Agent(
             config,
             on_event=self._on_agent_event,
@@ -110,6 +114,7 @@ class TalosApp(App):
                 data = self.store.load(self.resume_id)
                 self.session_id = data["id"]
                 self.messages = data["messages"]
+                self.turn_checkpoints = data.get("checkpoints", [])
                 self._render_loaded_session()
             except FileNotFoundError:
                 self._enter_chat_mode()
@@ -121,6 +126,7 @@ class TalosApp(App):
         yield SystemCommand("List sessions (/sessions)", "Show saved sessions", lambda: self.action_run_slash("/sessions"))
         yield SystemCommand("Compact context (/compact)", "Summarize older history", lambda: self.action_run_slash("/compact"))
         yield SystemCommand("Rewind turn (/rewind)", "Undo the last user turn", lambda: self.action_run_slash("/rewind"))
+        yield SystemCommand("Show diff (/diff)", "Show file changes since session start", lambda: self.action_run_slash("/diff"))
         yield SystemCommand("Show TODOs (/todos)", "Display current TODO list", lambda: self.action_run_slash("/todos"))
 
     def _enter_chat_mode(self) -> None:
@@ -177,11 +183,21 @@ class TalosApp(App):
             return
 
         if text.startswith("/"):
-            result = handle_command(text, self.session_id, self.messages, self.agent, self.store)
+            result = handle_command(
+                text,
+                self.session_id,
+                self.messages,
+                self.agent,
+                self.store,
+                checkpoints=self.checkpoints,
+                turn_checkpoints=self.turn_checkpoints,
+            )
             if result.handled:
                 self.session_id = result.session_id
                 if result.messages is not None:
                     self.messages = result.messages
+                if result.checkpoints is not None:
+                    self.turn_checkpoints = result.checkpoints
                 if result.should_exit:
                     self.exit()
                     return
@@ -201,6 +217,10 @@ class TalosApp(App):
                     self._append_note(result.output)
                 return
 
+        if shutil.which("git"):
+            sha = self.checkpoints.snapshot()
+            self.turn_checkpoints.append({"tree_sha": sha})
+
         self._enter_chat_mode()
         self._append_to_chat(UserMessage(text))
         self.messages.append({"role": "user", "content": text})
@@ -210,7 +230,12 @@ class TalosApp(App):
     def _run_agent_turn(self) -> None:
         try:
             self.agent.run_turn(self.messages)
-            self.store.save(self.session_id, self.messages, self.config.model)
+            self.store.save(
+                self.session_id,
+                self.messages,
+                self.config.model,
+                checkpoints=self.turn_checkpoints,
+            )
         except Exception as e:
             self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
         finally:
@@ -225,6 +250,8 @@ class TalosApp(App):
                 self.messages,
                 self.agent,
                 self.store,
+                checkpoints=self.checkpoints,
+                turn_checkpoints=self.turn_checkpoints,
             )
             if result.messages is not None:
                 self.messages = result.messages

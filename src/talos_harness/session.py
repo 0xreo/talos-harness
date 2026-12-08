@@ -9,14 +9,26 @@ def new_session_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def rewind(messages: list[dict[str, Any]], steps: int = 1) -> list[dict[str, Any]]:
+def rewind(
+    messages: list[dict[str, Any]],
+    steps: int = 1,
+    checkpoints: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    ckpts = list(checkpoints or [])
     if steps <= 0:
-        return messages
+        return messages, ckpts, None
     user_idxs = [i for i, m in enumerate(messages) if m.get("role") == "user"]
     if not user_idxs:
-        return messages
-    cut_idx = user_idxs[-min(steps, len(user_idxs))]
-    return messages[:cut_idx]
+        return messages, ckpts, None
+
+    drop_count = min(steps, len(user_idxs))
+    cut_idx = user_idxs[-drop_count]
+    target_tree_sha: str | None = None
+    if len(ckpts) >= drop_count:
+        target_tree_sha = ckpts[-drop_count].get("tree_sha")
+        ckpts = ckpts[:-drop_count]
+
+    return messages[:cut_idx], ckpts, target_tree_sha
 
 
 class SessionStore:
@@ -26,7 +38,13 @@ class SessionStore:
     def _path(self, session_id: str) -> Path:
         return self.sessions_dir / f"{session_id}.json"
 
-    def save(self, session_id: str, messages: list[dict[str, Any]], model: str) -> Path:
+    def save(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        model: str,
+        checkpoints: list[dict[str, Any]] | None = None,
+    ) -> Path:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         path = self._path(session_id)
         now = datetime.now(timezone.utc).isoformat()
@@ -45,6 +63,7 @@ class SessionStore:
             "updated_at": now,
             "model": model,
             "messages": messages,
+            "checkpoints": checkpoints if checkpoints is not None else [],
         }
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return path
@@ -53,7 +72,9 @@ class SessionStore:
         path = self._path(session_id)
         if not path.is_file():
             raise FileNotFoundError(f"Session not found: {session_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.setdefault("checkpoints", [])
+        return data
 
     def list_sessions(self, limit: int = 10) -> list[dict[str, Any]]:
         if not self.sessions_dir.is_dir():

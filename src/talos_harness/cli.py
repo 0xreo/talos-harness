@@ -1,4 +1,5 @@
 import argparse
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,7 @@ from rich.panel import Panel
 from rich.status import Status
 
 from talos_harness.agent import Agent
+from talos_harness.checkpoints import CheckpointManager
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
 from talos_harness.prompt import InputPrompt
@@ -181,12 +183,15 @@ def main() -> None:
     agent = Agent(config, on_event=on_event, approval_handler=make_approval_handler(stop_spinner))
     print_banner(config, agent.sandbox_backend)
     store = SessionStore(config.workspace_dir / ".talos" / "sessions")
+    checkpoints = CheckpointManager(config.workspace_dir)
+    turn_checkpoints: list[dict[str, Any]] = []
 
     if args.resume:
         try:
             data = store.load(args.resume)
             session_id = data["id"]
             messages = data["messages"]
+            turn_checkpoints = data.get("checkpoints", [])
             console.print(f"[dim]Resumed session {session_id}.[/dim]")
         except FileNotFoundError:
             console.print(f"[red]Session not found: {args.resume}[/red]")
@@ -207,21 +212,35 @@ def main() -> None:
         if not user_input.strip():
             continue
 
-        result = handle_command(user_input, session_id, messages, agent, store)
+        result = handle_command(
+            user_input,
+            session_id,
+            messages,
+            agent,
+            store,
+            checkpoints=checkpoints,
+            turn_checkpoints=turn_checkpoints,
+        )
         if result.handled:
             if result.output:
                 console.print(f"[dim]{result.output}[/dim]")
             session_id = result.session_id
             if result.messages is not None:
                 messages = result.messages
+            if result.checkpoints is not None:
+                turn_checkpoints = result.checkpoints
             if result.should_exit:
                 break
             continue
 
+        if shutil.which("git"):
+            sha = checkpoints.snapshot()
+            turn_checkpoints.append({"tree_sha": sha})
+
         messages.append({"role": "user", "content": user_input})
         try:
             agent.run_turn(messages)
-            store.save(session_id, messages, config.model)
+            store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
         except Exception as e:
             on_event("error", {"error": str(e)})
 
