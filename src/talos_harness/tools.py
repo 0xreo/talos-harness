@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from talos_harness.context import ContextManager
-from talos_harness.sandbox import run_sandboxed
+from talos_harness.sandbox import ShellInfo, run_sandboxed
 from talos_harness.skills import Skill, read_skill
 from talos_harness.todos import TodoItem, TodoManager
 
@@ -48,9 +48,10 @@ def run_shell(
     cwd: Path,
     timeout: int = 30,
     sandbox_enabled: bool = True,
+    shell: ShellInfo | None = None,
 ) -> str:
     if sandbox_enabled:
-        return run_sandboxed(command, cwd, timeout=timeout)
+        return run_sandboxed(command, cwd, timeout=timeout, shell=shell)
 
     try:
         result = subprocess.run(
@@ -275,6 +276,7 @@ def create_default_tools(
     workspace_dir: Path,
     context: ContextManager | None = None,
     sandbox_enabled: bool = True,
+    shell: ShellInfo | None = None,
 ) -> list[Tool]:
     bash_tool = Tool(
         name="bash",
@@ -289,7 +291,12 @@ def create_default_tools(
             },
             "required": ["command"],
         },
-        fn=lambda command: run_shell(command, cwd=workspace_dir, sandbox_enabled=sandbox_enabled),
+        fn=lambda command: run_shell(
+            command,
+            cwd=workspace_dir,
+            sandbox_enabled=sandbox_enabled,
+            shell=shell,
+        ),
     )
 
     read_file_tool = Tool(

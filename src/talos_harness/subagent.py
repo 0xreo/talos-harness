@@ -7,6 +7,7 @@ from talos_harness.config import AgentConfig
 from talos_harness.history import ToolOutputSpiller
 from talos_harness.llm import call_llm, create_client
 from talos_harness.permissions import PermissionManager
+from talos_harness.sandbox import detect_shell, format_env_context
 from talos_harness.tools import Tool
 
 WITHHELD_TOOLS = {"task", "write_todos", "write_file", "str_replace"}
@@ -38,8 +39,9 @@ def run_subagent(
 
     client = create_client(config)
     active_model = model or config.model
+    env_ctx = format_env_context(config.workspace_dir, detect_shell(config.shell))
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT},
+        {"role": "system", "content": f"{SUBAGENT_SYSTEM_PROMPT}\n\n{env_ctx}"},
         {"role": "user", "content": prompt},
     ]
 

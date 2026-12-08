@@ -186,14 +186,22 @@ class ToolCard(Collapsible):
 
 
 class StatusBar(Horizontal):
-    def __init__(self, skill_count: int, sandbox_backend: str, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        skill_count: int,
+        sandbox_backend: str,
+        shell_name: str = "",
+        **kwargs: Any,
+    ) -> None:
         super().__init__(id="status-bar", **kwargs)
         self.skill_count = skill_count
         self.sandbox_backend = sandbox_backend
+        self.shell_name = shell_name
 
     def compose(self):
+        shell_part = f" · {self.shell_name}" if self.shell_name else ""
         yield Static(
-            f"[green]●[/green] {self.skill_count} skills · {self.sandbox_backend}",
+            f"[green]●[/green] {self.skill_count} skills · {self.sandbox_backend}{shell_part}",
             id="status-left",
         )
         yield Static("v0.1.0", id="status-right")

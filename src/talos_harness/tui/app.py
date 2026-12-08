@@ -97,7 +97,11 @@ class TalosApp(App):
                             id="hint-right",
                         )
 
-        yield StatusBar(len(self.agent.skills), self.agent.sandbox_backend)
+        yield StatusBar(
+            len(self.agent.skills),
+            self.agent.sandbox_backend,
+            self.agent.shell_info.name,
+        )
 
     def on_mount(self) -> None:
         self.query_one("#prompt-input", PromptInput).focus()

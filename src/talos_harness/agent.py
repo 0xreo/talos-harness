@@ -10,7 +10,7 @@ from talos_harness.context import ContextManager
 from talos_harness.history import ToolOutputSpiller, strip_old_tool_outputs
 from talos_harness.llm import ContextOverflowError, call_llm_stream, create_client
 from talos_harness.permissions import PermissionManager
-from talos_harness.sandbox import detect_backend
+from talos_harness.sandbox import detect_backend, detect_shell, format_env_context
 from talos_harness.skills import build_skills_prompt, discover_skills
 from talos_harness.subagent import run_subagent
 from talos_harness.todos import TodoManager
@@ -42,6 +42,7 @@ class Agent:
         self.permissions = permissions or PermissionManager()
         self.approval_handler = approval_handler
         self.sandbox_backend = detect_backend() if sandbox_enabled else "disabled"
+        self.shell_info = detect_shell(config.shell)
         self.on_event = on_event
         self.check_steering = check_steering
         self.client = create_client(config)
@@ -59,6 +60,7 @@ class Agent:
             "to a sub-agent so you keep your own context clean. "
             "Do not create a memory/ folder unless the user explicitly asks you to create such."
         )
+        base_prompt = f"{base_prompt}\n\n{format_env_context(config.workspace_dir, self.shell_info)}"
         if extra_system_prompt:
             base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
 
@@ -76,6 +78,7 @@ class Agent:
             config.workspace_dir,
             context=self.context,
             sandbox_enabled=sandbox_enabled,
+            shell=self.shell_info,
         ) + (extra_tools or [])
         all_tools.append(
             create_todo_tool(

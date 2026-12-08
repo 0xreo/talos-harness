@@ -6,18 +6,24 @@ SAFE_TOOLS = {"read_file", "read_skill", "glob", "grep", "write_todos", "write_f
 DENY_PATTERNS = [
     r"\brm\s+-rf\s+/(?:\s|$)",
     r"\bdel\s+/s\s+/q\s+[a-zA-Z]:\\",
+    r"\bRemove-Item\s+-Recurse\s+-Force\s+[a-zA-Z]:\\",
     r"\bformat\s+",
+    r"\bFormat-Volume\b",
     r"\bsudo\s+",
     r"\bshutdown\b",
+    r"\b(?:Stop-Computer|Restart-Computer)\b",
 ]
 
 ALLOW_PATTERNS = [
     r"^(?:dir|ls|pwd|cd)\b",
     r"^(?:echo|cat|type|Get-Content)\s+",
+    r"^(?:Get-ChildItem|Get-Location|Select-String|Test-Path|Where-Object)\b",
     r"^git\s+(?:status|diff|log)\b",
     r"^python\s+--version\b",
     r"^uv\s+run\s+pytest\b",
 ]
+
+CHAIN_OPERATORS = ("&&", "||", ";", "|", ">", "`")
 
 
 class PermissionManager:
@@ -42,6 +48,9 @@ class PermissionManager:
 
         if command in self.session_allowed:
             return "allow", ""
+
+        if any(op in command for op in CHAIN_OPERATORS):
+            return "ask", f"Shell command requires approval: {command}"
 
         for pattern in ALLOW_PATTERNS:
             if re.search(pattern, command, re.IGNORECASE):
