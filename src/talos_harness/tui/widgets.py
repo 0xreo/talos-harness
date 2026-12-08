@@ -70,53 +70,6 @@ def get_git_status_summary(workspace_dir: Path) -> tuple[str, str]:
         return "none", ""
 
 
-class TopBar(Vertical):
-    def __init__(
-        self,
-        workspace_dir: Path,
-        model: str,
-        skill_count: int,
-        sandbox_backend: str,
-        shell_name: str,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(id="top-bar", **kwargs)
-        self.workspace_dir = workspace_dir
-        self.model = model
-        self.skill_count = skill_count
-        self.sandbox_backend = sandbox_backend
-        self.shell_name = shell_name
-        self.branch, _ = get_git_status_summary(workspace_dir)
-        self.cached_tokens = 0
-        self.border_title = "TALOS v0.2.2"
-
-    def compose(self):
-        with Horizontal(id="top-bar-row"):
-            yield Static("", id="top-left")
-            yield Static("", id="top-right")
-
-    def on_mount(self) -> None:
-        self.refresh_info()
-
-    def refresh_info(self, in_chat: bool = False) -> None:
-        self.border_title = "TALOS CHAT v0.2.2" if in_chat else "TALOS v0.2.2"
-        left = self.query_one("#top-left", Static)
-        right = self.query_one("#top-right", Static)
-
-        branch_txt = f"[Branch: {self.branch}]" if self.branch != "none" else "[No git]"
-        cache_txt = f" [green][{self.cached_tokens:,} tokens cached][/green]" if self.cached_tokens else ""
-        left.update(f"{branch_txt} [{self.skill_count} skills · active]{cache_txt}")
-        right.update(f"[{self.sandbox_backend} · {self.shell_name}] [{self.model}]")
-
-    def update_model(self, model: str, in_chat: bool = False) -> None:
-        self.model = model
-        self.refresh_info(in_chat=in_chat)
-
-    def update_usage(self, usage: UsageStats, in_chat: bool = False) -> None:
-        self.cached_tokens = usage.cached_tokens
-        self.refresh_info(in_chat=in_chat)
-
-
 class HeroLogo(Static):
     def __init__(self, workspace_dir: Path, **kwargs: Any) -> None:
         branch, _ = get_git_status_summary(workspace_dir)

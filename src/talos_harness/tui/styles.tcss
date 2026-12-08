@@ -47,31 +47,11 @@ SessionTabBar {
     background: #27272a;
 }
 
-#top-bar {
-    height: auto;
-    width: 100%;
-    border: round #3f3f46;
-    border-title-color: #e4e4e7;
-    border-title-style: bold;
-    background: #0b0b0c;
-    padding: 0 1;
-    margin: 0 1;
-}
-
-#top-bar-row {
-    height: 1;
-    width: 100%;
-}
-
-#top-left {
-    width: 1fr;
-    color: #a1a1aa;
-}
-
-#top-right {
+#tab-version {
     width: auto;
-    color: #a1a1aa;
-    text-align: right;
+    height: 1;
+    color: #71717a;
+    padding: 0 1;
 }
 
 #main-pane {
@@ -85,7 +65,7 @@ SessionTabBar {
     height: auto;
     content-align: center middle;
     text-align: center;
-    margin: 1 0 1 0;
+    margin: 4 0 1 0;
 }
 
 Screen.in-chat #hero {
@@ -289,6 +269,17 @@ Screen.in-chat #landing-spacer {
     background: #0b0b0c;
     color: #71717a;
     padding: 0 2;
+}
+
+#footer-left {
+    width: 1fr;
+    color: #71717a;
+}
+
+#footer-right {
+    width: auto;
+    color: #71717a;
+    text-align: right;
 }
 
 ApprovalModal {

@@ -6,7 +6,7 @@ from typing import Any
 from textual import work
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import ContentSwitcher, Markdown, OptionList, Static, TextArea
 
@@ -34,7 +34,6 @@ from talos_harness.tui.widgets import (
     TelemetryCard,
     ThinkingLoader,
     ToolCard,
-    TopBar,
     UserMessage,
 )
 
@@ -134,13 +133,6 @@ class TalosApp(App):
 
     def compose(self) -> ComposeResult:
         yield SessionTabBar()
-        yield TopBar(
-            workspace_dir=self.config.workspace_dir,
-            model=self.config.model,
-            skill_count=len(self.agent.skills),
-            sandbox_backend=self.agent.sandbox_backend,
-            shell_name=self.agent.shell_info.name,
-        )
 
         with Vertical(id="main-pane"):
             yield HeroLogo(self.config.workspace_dir, id="hero")
@@ -154,14 +146,15 @@ class TalosApp(App):
                 yield SlashPopup(id="slash-popup")
                 yield PromptCard(self.config.model, id="prompt-card")
 
-        yield Static(
-            "[bold #e4e4e7][Ctrl+T][/bold #e4e4e7] New Tab   "
-            "[bold #e4e4e7][Ctrl+W][/bold #e4e4e7] Close   "
-            "[bold #e4e4e7][Ctrl+P][/bold #e4e4e7] Commands   "
-            "[bold #e4e4e7][Ctrl+M][/bold #e4e4e7] Models   "
-            "[bold #e4e4e7][Ctrl+Q][/bold #e4e4e7] Quit",
-            id="footer-bar",
-        )
+        skill_count = len(self.agent.skills)
+        skill_label = "skill" if skill_count == 1 else "skills"
+        with Horizontal(id="footer-bar"):
+            yield Static(f"[green]●[/green] {skill_count} {skill_label}", id="footer-left")
+            yield Static(
+                "[bold #e4e4e7]ctrl+t[/bold #e4e4e7] new tab   "
+                "[bold #e4e4e7]ctrl+m[/bold #e4e4e7] models",
+                id="footer-right",
+            )
 
     def on_mount(self) -> None:
         self._warm_model_cache()
@@ -231,7 +224,6 @@ class TalosApp(App):
             self.screen.add_class("in-chat")
         else:
             self.screen.remove_class("in-chat")
-        self.query_one(TopBar).refresh_info(in_chat=sess.in_chat)
 
     def on_tab_item_selected(self, event: TabItem.Selected) -> None:
         self.switch_to_session(event.session_id)
@@ -286,14 +278,12 @@ class TalosApp(App):
             self.sessions[sid].in_chat = True
         if sid == self.active_session_id and not self.screen.has_class("in-chat"):
             self.screen.add_class("in-chat")
-            self.query_one(TopBar).refresh_info(in_chat=True)
 
     def _exit_chat_mode(self) -> None:
         if self.active_session_id and self.active_session_id in self.sessions:
             self.sessions[self.active_session_id].in_chat = False
         if self.screen.has_class("in-chat"):
             self.screen.remove_class("in-chat")
-            self.query_one(TopBar).refresh_info(in_chat=False)
             self.query_one(QuickActionsBox).refresh_actions()
 
     def _append_to_chat(self, widget, session_id: str | None = None) -> None:
@@ -373,11 +363,9 @@ class TalosApp(App):
             except ValueError as e:
                 self.notify(str(e), severity="error")
                 return
-            in_chat = self.screen.has_class("in-chat")
             self.query_one("#prompt-footer", Static).update(
                 f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
             )
-            self.query_one(TopBar).update_model(m_id, in_chat=in_chat)
             self.notify(f"Switched model to {m_id}")
 
         self.push_screen(ModelSelectModal(), _on_selected)
@@ -600,9 +588,7 @@ class TalosApp(App):
             header = f"[bold]TODOs ({done}/{len(items)} done)[/bold]\n"
             self._append_to_chat(Static(header + "\n".join(lines), classes="todo-card"))
         elif event_type == "usage":
-            usage = data.get("usage")
-            if usage is not None:
-                self.query_one(TopBar).update_usage(usage, in_chat=self.screen.has_class("in-chat"))
+            pass
         elif event_type == "assistant":
             if data.get("streamed") is True:
                 return
