@@ -12,7 +12,7 @@ WITHHELD_TOOLS = {"task", "write_todos", "write_file", "str_replace"}
 
 SUBAGENT_SYSTEM_PROMPT = (
     "You are an isolated codebase exploration sub-agent. "
-    "Use read-only tools (read_file, bash) to thoroughly answer the prompt, "
+    "Use read-only tools (glob, grep, read_file, bash) to thoroughly answer the prompt, "
     "then return a clear, structured summary with exact file paths and findings. "
     "Do not attempt to modify files."
 )

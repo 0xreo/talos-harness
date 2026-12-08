@@ -48,6 +48,8 @@ class Agent:
         base_prompt = (
             "You are a helpful coding assistant. "
             "Always read a file with read_file before editing it. "
+            "Use glob to find files by pattern and grep to search file contents—prefer them over bash for code exploration. "
+            "For large files, use read_file with offset and limit. "
             "Use str_replace for targeted edits to existing files; "
             "use write_file only for new files or full rewrites. "
             "For multi-step tasks (3+ steps), use write_todos to plan your work first. "

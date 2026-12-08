@@ -26,6 +26,22 @@ from talos_harness.tui.widgets import (
 
 
 def _format_tool_title(name: str, args: dict[str, Any]) -> str:
+    if name == "glob":
+        return f'glob({args.get("pattern", "")!r})'
+    if name == "grep":
+        pat = repr(args.get("pattern", ""))
+        inc = args.get("include")
+        return f"grep({pat}, include={inc!r})" if inc else f"grep({pat})"
+    if name == "read_file":
+        path = repr(args.get("path", ""))
+        offset = args.get("offset")
+        limit = args.get("limit")
+        if offset or limit:
+            start = offset or 1
+            end = start + (limit or 200) - 1
+            return f"read_file({path}, lines {start}..{end})"
+        return f"read_file({path})"
+
     parts = []
     for k, v in args.items():
         val = repr(v)
