@@ -44,7 +44,7 @@ class SessionTabBar(Horizontal):
     def compose(self) -> ComposeResult:
         with Horizontal(id="tabs-scroll-area"):
             yield Static("+", id="tab-add-btn", classes="tab-btn")
-        yield Static("v0.2.3", id="tab-version")
+        yield Static("v0.2.4", id="tab-version")
 
     def on_click(self, event) -> None:
         if getattr(event.widget, "id", None) == "tab-add-btn":

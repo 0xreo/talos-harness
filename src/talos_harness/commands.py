@@ -13,6 +13,8 @@ COMMANDS: dict[str, str] = {
     "/rewind": "Undo the last N turns (and disk edits)",
     "/diff": "Show file changes since session start",
     "/todos": "Show current TODO list",
+    "/skills": "List installed skills",
+    "/install-skill": "Install a skill from GitHub",
     "/compact": "Summarize older history to free context",
     "/models": "Switch model",
     "/connect": "Connect a provider API key",
@@ -60,6 +62,45 @@ def handle_command(
         return CommandResult(
             handled=True,
             output=formatted or "No active TODOs.",
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/skills":
+        if not agent.skill_manager.skills:
+            return CommandResult(
+                handled=True,
+                output="No skills installed. Use `/install-skill <repo> [skill-name]` to add one.",
+                messages=messages,
+                session_id=session_id,
+            )
+        lines = ["Installed Skills:"]
+        for name, s in agent.skill_manager.skills.items():
+            lines.append(f"  • {name:<22} {s.description}")
+        return CommandResult(
+            handled=True,
+            output="\n".join(lines),
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/install-skill":
+        if not args:
+            return CommandResult(
+                handled=True,
+                output=(
+                    "Usage: /install-skill <github-repo> [skill-name]\n"
+                    "Example: /install-skill anthropics/skills frontend-design"
+                ),
+                messages=messages,
+                session_id=session_id,
+            )
+        repo = args[0]
+        skill_name = args[1] if len(args) > 1 else None
+        output = agent.skill_manager.install_from_git(repo, skill_name)
+        return CommandResult(
+            handled=True,
+            output=output,
             messages=messages,
             session_id=session_id,
         )

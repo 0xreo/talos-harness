@@ -9,7 +9,7 @@ from typing import Any
 
 from talos_harness.context import ContextManager
 from talos_harness.sandbox import ShellInfo, run_sandboxed
-from talos_harness.skills import Skill, read_skill
+from talos_harness.skills import Skill, SkillManager, read_skill
 from talos_harness.todos import TodoItem, TodoManager
 
 IGNORE_DIRS = {
@@ -438,6 +438,28 @@ def create_default_tools(
     )
 
     return [bash_tool, read_file_tool, glob_tool, grep_tool, write_file_tool, str_replace_tool]
+
+
+def create_read_skill_tool(skill_manager: SkillManager) -> Tool:
+    return Tool(
+        name="read_skill",
+        description=(
+            "Load the full instructions and workflows for an available skill. "
+            "Call this whenever a task matches one of the available skill descriptions."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The exact name of the skill to load.",
+                },
+            },
+            "required": ["name"],
+        },
+        fn=skill_manager.read_skill,
+        read_only=True,
+    )
 
 
 def create_skill_tool(skills: dict[str, Skill]) -> Tool:

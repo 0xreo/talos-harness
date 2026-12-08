@@ -436,6 +436,11 @@ class TalosApp(App):
                 else:
                     self._enter_chat_mode()
 
+                if cmd_name == "/install-skill":
+                    count = len(self.agent.skill_manager.skills)
+                    label = "skill" if count == 1 else "skills"
+                    self.query_one("#footer-left", Static).update(f"[green]●[/green] {count} {label}")
+
                 if result.output:
                     self._append_note(result.output)
                 return

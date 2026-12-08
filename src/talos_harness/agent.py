@@ -17,13 +17,13 @@ from talos_harness.llm import ContextOverflowError, call_llm_stream, create_clie
 from talos_harness.permissions import PermissionManager
 from talos_harness.providers import PROVIDERS
 from talos_harness.sandbox import detect_backend, detect_shell, format_env_context
-from talos_harness.skills import build_skills_prompt, discover_skills
+from talos_harness.skills import SkillManager
 from talos_harness.subagent import run_subagent
 from talos_harness.todos import TodoManager
 from talos_harness.tools import (
     Tool,
     create_default_tools,
-    create_skill_tool,
+    create_read_skill_tool,
     create_task_tool,
     create_todo_tool,
 )
@@ -99,9 +99,11 @@ class Agent:
         if extra_system_prompt:
             base_prompt = f"{base_prompt}\n\n{extra_system_prompt}"
 
-        self.skills = discover_skills(config.workspace_dir, extra_skill_dirs)
-        if self.skills:
-            base_prompt = f"{base_prompt}\n\n{build_skills_prompt(self.skills)}"
+        self.skill_manager = SkillManager(config.workspace_dir, extra_dirs=extra_skill_dirs)
+        self.skills = self.skill_manager.skills
+        summary_prompt = self.skill_manager.get_summary_prompt()
+        if summary_prompt:
+            base_prompt = f"{base_prompt}\n\n{summary_prompt}"
 
         self.system_prompt = base_prompt
         self.todos = TodoManager()
@@ -121,8 +123,7 @@ class Agent:
                 on_update=lambda items: self._emit("todos_updated", {"items": items}),
             )
         )
-        if self.skills:
-            all_tools.append(create_skill_tool(self.skills))
+        all_tools.append(create_read_skill_tool(self.skill_manager))
 
         self.tools: dict[str, Tool] = {t.name: t for t in all_tools}
         task_tool = create_task_tool(
