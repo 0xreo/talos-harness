@@ -73,7 +73,7 @@ class TalosApp(App):
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.agent.system_prompt}
         ]
-        self._pending_tools: list[ToolCard] = []
+        self._tool_cards: dict[str, ToolCard] = {}
         self._md_stream = None
 
     def compose(self) -> ComposeResult:
@@ -184,6 +184,7 @@ class TalosApp(App):
 
                 cmd_name = text.strip().split()[0]
                 if cmd_name in ("/new", "/clear"):
+                    self._tool_cards.clear()
                     self.query_one("#chat-scroll", VerticalScroll).remove_children()
                     self.screen.remove_class("in-chat")
                     return
@@ -281,8 +282,10 @@ class TalosApp(App):
             if name == "write_todos":
                 return
             title = _format_tool_title(name, data.get("arguments", {}))
-            card = ToolCard(title=title)
-            self._pending_tools.append(card)
+            card = ToolCard(title=f"⏳ {title}")
+            tc_id = data.get("id")
+            if tc_id:
+                self._tool_cards[tc_id] = card
             self._append_to_chat(card)
         elif event_type == "tool_result":
             name = data.get("name", "")
@@ -291,11 +294,14 @@ class TalosApp(App):
             output = data.get("result", "")
             if len(output) > 2000:
                 output = output[:2000] + f"\n... ({len(output) - 2000} more chars)"
-            if self._pending_tools:
-                card = self._pending_tools.pop(0)
+            tc_id = data.get("id", "")
+            card = self._tool_cards.pop(tc_id, None) if tc_id else None
+            if card is not None:
                 card.set_output(output)
+                if card.title.startswith("⏳ "):
+                    card.title = "✓ " + card.title[2:]
             else:
-                self._append_to_chat(ToolCard(title=name, output=output))
+                self._append_to_chat(ToolCard(title=f"✓ {name}", output=output))
         elif event_type == "todos_updated":
             items = data.get("items", [])
             done = sum(1 for t in items if t.status == "done")

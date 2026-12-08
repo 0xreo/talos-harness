@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -13,14 +14,18 @@ class ContextManager:
         self.workspace_dir = workspace_dir
         self.seen_files: dict[Path, float] = {}
         self.extra_providers = extra_providers or []
+        self._lock = threading.Lock()
 
     def reset(self) -> None:
-        self.seen_files.clear()
+        with self._lock:
+            self.seen_files.clear()
 
     def record_file(self, path: Path) -> None:
         resolved = path.resolve()
         if resolved.is_file():
-            self.seen_files[resolved] = resolved.stat().st_mtime
+            mtime = resolved.stat().st_mtime
+            with self._lock:
+                self.seen_files[resolved] = mtime
 
     def check_stale_files(self) -> list[str]:
         stale: list[str] = []

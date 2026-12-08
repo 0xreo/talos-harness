@@ -1,3 +1,4 @@
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ class ToolOutputSpiller:
         self.tmp_dir = tmp_dir
         self.max_chars = max_chars
         self.created_files: list[Path] = []
+        self._lock = threading.Lock()
 
     def cap(self, text: str, tool_name: str) -> str:
         if len(text) <= self.max_chars:
@@ -16,7 +18,8 @@ class ToolOutputSpiller:
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         out_path = self.tmp_dir / f"{tool_name}_{uuid.uuid4().hex[:6]}.txt"
         out_path.write_text(text, encoding="utf-8")
-        self.created_files.append(out_path)
+        with self._lock:
+            self.created_files.append(out_path)
 
         return (
             f"{text[:self.max_chars]}\n\n"

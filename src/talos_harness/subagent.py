@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from talos_harness.config import AgentConfig
@@ -55,7 +56,7 @@ def run_subagent(
                 emit("subagent_done", {"content": content})
                 return content
 
-            for tc in message.tool_calls:
+            def _run_tc(tc) -> dict[str, Any]:
                 name = tc.function.name
                 try:
                     args = json.loads(tc.function.arguments or "{}")
@@ -89,11 +90,27 @@ def run_subagent(
                             result = f"Error running tool '{name}': {e}"
 
                 capped = spiller.cap(str(result), name)
-                messages.append({
+                return {
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": capped,
-                })
+                }
+
+            def _can_parallel(tc) -> bool:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    return False
+                decision, _ = permissions.check(tc.function.name, args)
+                return decision == "allow"
+
+            if len(message.tool_calls) > 1 and all(_can_parallel(tc) for tc in message.tool_calls):
+                with ThreadPoolExecutor(max_workers=min(8, len(message.tool_calls))) as pool:
+                    futures = [pool.submit(_run_tc, tc) for tc in message.tool_calls]
+                    messages.extend(f.result() for f in futures)
+            else:
+                for tc in message.tool_calls:
+                    messages.append(_run_tc(tc))
 
         emit("subagent_done", {"content": "(sub-agent reached max steps)"})
         return "(sub-agent reached max steps)"

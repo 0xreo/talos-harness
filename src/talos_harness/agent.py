@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,89 @@ class Agent:
         })
         return new_messages
 
+    def _is_parallel_safe(self, tc: dict[str, Any]) -> bool:
+        name = tc["function"]["name"]
+        tool = self.tools.get(name)
+        if tool is None or not tool.read_only:
+            return False
+        try:
+            args = json.loads(tc["function"].get("arguments") or "{}")
+        except json.JSONDecodeError:
+            return False
+        decision, _ = self.permissions.check(name, args)
+        return decision == "allow"
+
+    def _run_single_tool(
+        self,
+        tc: dict[str, Any],
+        spiller: ToolOutputSpiller,
+    ) -> dict[str, Any]:
+        tc_id = tc["id"]
+        fn = tc["function"]
+        name = fn["name"]
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError as e:
+            result = f"Error: invalid JSON arguments: {e}"
+        else:
+            self._emit("tool_call", {"id": tc_id, "name": name, "arguments": args})
+            tool = self.tools.get(name)
+            if tool is None:
+                result = f"Error: unknown tool '{name}'"
+            else:
+                decision, reason = self.permissions.check(name, args)
+                try:
+                    if decision == "deny":
+                        result = f"Permission denied: {reason}"
+                    elif decision == "ask":
+                        if self.approval_handler is None:
+                            result = f"Permission denied (no approval handler configured): {reason}"
+                        else:
+                            choice = self.approval_handler(name, args, reason)
+                            if choice == "always":
+                                key = name if name != "bash" else str(args.get("command", "")).strip()
+                                self.permissions.allow_for_session(key)
+                            if choice in ("yes", "always"):
+                                result = tool.fn(**args)
+                            else:
+                                result = "User denied permission to run this tool."
+                    else:
+                        result = tool.fn(**args)
+                except Exception as e:
+                    result = f"Error running tool '{name}': {e}"
+
+        capped = spiller.cap(str(result), name)
+        self._emit("tool_result", {"id": tc_id, "name": name, "result": capped})
+        return {
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "content": capped,
+        }
+
+    def _execute_tool_batch(
+        self,
+        tool_calls: list[dict[str, Any]],
+        spiller: ToolOutputSpiller,
+    ) -> list[dict[str, Any]]:
+        batches: list[tuple[bool, list[dict[str, Any]]]] = []
+        for tc in tool_calls:
+            safe = self._is_parallel_safe(tc)
+            if safe and batches and batches[-1][0]:
+                batches[-1][1].append(tc)
+            else:
+                batches.append((safe, [tc]))
+
+        tool_messages: list[dict[str, Any]] = []
+        for is_parallel, batch in batches:
+            if is_parallel and len(batch) > 1:
+                with ThreadPoolExecutor(max_workers=min(8, len(batch))) as pool:
+                    futures = [pool.submit(self._run_single_tool, tc, spiller) for tc in batch]
+                    tool_messages.extend(f.result() for f in futures)
+            else:
+                for tc in batch:
+                    tool_messages.append(self._run_single_tool(tc, spiller))
+        return tool_messages
+
     def run_turn(self, messages: list[dict[str, Any]], max_steps: int = 20) -> str:
         strip_old_tool_outputs(messages)
         spiller = ToolOutputSpiller(self.config.workspace_dir / ".talos" / "tmp")
@@ -174,48 +258,7 @@ class Agent:
                     self._emit("assistant", {"content": content, "streamed": streamed_any})
                     return content
 
-                for tc in tool_calls:
-                    fn = tc["function"]
-                    name = fn["name"]
-                    try:
-                        args = json.loads(fn.get("arguments") or "{}")
-                    except json.JSONDecodeError as e:
-                        args = {}
-                        result = f"Error: invalid JSON arguments: {e}"
-                    else:
-                        self._emit("tool_call", {"name": name, "arguments": args})
-                        tool = self.tools.get(name)
-                        if tool is None:
-                            result = f"Error: unknown tool '{name}'"
-                        else:
-                            decision, reason = self.permissions.check(name, args)
-                            try:
-                                if decision == "deny":
-                                    result = f"Permission denied: {reason}"
-                                elif decision == "ask":
-                                    if self.approval_handler is None:
-                                        result = f"Permission denied (no approval handler configured): {reason}"
-                                    else:
-                                        choice = self.approval_handler(name, args, reason)
-                                        if choice == "always":
-                                            key = name if name != "bash" else str(args.get("command", "")).strip()
-                                            self.permissions.allow_for_session(key)
-                                        if choice in ("yes", "always"):
-                                            result = tool.fn(**args)
-                                        else:
-                                            result = "User denied permission to run this tool."
-                                else:
-                                    result = tool.fn(**args)
-                            except Exception as e:
-                                result = f"Error running tool '{name}': {e}"
-
-                    capped = spiller.cap(str(result), name)
-                    self._emit("tool_result", {"name": name, "result": capped})
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": capped,
-                    })
+                messages.extend(self._execute_tool_batch(tool_calls, spiller))
 
             return "Error: max steps reached"
         finally:

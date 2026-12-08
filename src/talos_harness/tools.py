@@ -30,6 +30,7 @@ class Tool:
     description: str
     parameters: dict[str, Any]
     fn: Callable[..., str]
+    read_only: bool = False
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -315,6 +316,7 @@ def create_default_tools(
         fn=lambda path, offset=1, limit=200: read_file(
             path, cwd=workspace_dir, offset=offset, limit=limit, context=context
         ),
+        read_only=True,
     )
 
     glob_tool = Tool(
@@ -335,6 +337,7 @@ def create_default_tools(
             "required": ["pattern"],
         },
         fn=lambda pattern, path=".": glob_files(pattern, cwd=workspace_dir, path=path),
+        read_only=True,
     )
 
     grep_tool = Tool(
@@ -369,6 +372,7 @@ def create_default_tools(
             include=include,
             case_insensitive=case_insensitive,
         ),
+        read_only=True,
     )
 
     write_file_tool = Tool(
@@ -444,6 +448,7 @@ def create_skill_tool(skills: dict[str, Skill]) -> Tool:
             "required": ["name"],
         },
         fn=lambda name: read_skill(name, skills),
+        read_only=True,
     )
 
 
@@ -506,4 +511,5 @@ def create_task_tool(runner_fn: Callable[[str], str]) -> Tool:
             "required": ["prompt"],
         },
         fn=lambda prompt, description="": runner_fn(prompt),
+        read_only=True,
     )
