@@ -15,9 +15,9 @@ from talos_harness.checkpoints import CheckpointManager
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
 from talos_harness.logs import get_logger
+from talos_harness.mcp_client import McpManager
 from talos_harness.providers import discover_all_connected_models
 from talos_harness.session import SessionStore, new_session_id
-from talos_harness.skills import SkillManager
 from talos_harness.tui.actions import TalosActionsMixin
 from talos_harness.tui.session_view import (
     format_tool_title,
@@ -124,16 +124,16 @@ class TalosApp(TalosActionsMixin, App):
                 yield AtFilePopup(self.config.workspace_dir, id="at-file-popup")
                 yield PromptCard(self.config.model, id="prompt-card")
 
-        skill_count = (
-            len(self._active_session().agent.skills)
+        mcp_count = (
+            self._active_session().agent.mcp_manager.server_count
             if self.active_session_id and self.active_session_id in self.sessions
-            else len(SkillManager(self.config.workspace_dir).skills)
+            else McpManager(self.config.workspace_dir).server_count
         )
-        skill_label = "skill" if skill_count == 1 else "skills"
+        mcp_label = "mcp" if mcp_count == 1 else "mcps"
         with Horizontal(id="footer-bar"):
-            yield Static(f"[green]●[/green] {skill_count} {skill_label}", id="footer-left")
+            yield Static(f"[green]●[/green] {mcp_count} {mcp_label}", id="footer-left")
             yield Static(
-                "[bold #e4e4e7]ctrl+t[/bold #e4e4e7] new tab   "
+                "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands   "
                 "[bold #e4e4e7]ctrl+m[/bold #e4e4e7] models",
                 id="footer-right",
             )

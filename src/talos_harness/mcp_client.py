@@ -122,6 +122,10 @@ class McpManager:
     def has_servers(self) -> bool:
         return bool(self._servers)
 
+    @property
+    def server_count(self) -> int:
+        return len(self._servers)
+
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._loop is not None and self._loop.is_running():
