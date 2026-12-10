@@ -117,9 +117,7 @@ class TalosApp(TalosActionsMixin, App):
             yield HeroLogo(self.config.workspace_dir, id="hero")
             yield QuickActionsBox()
             yield Vertical(id="landing-spacer")
-            switcher = ContentSwitcher(id="session-switcher")
-            switcher.border_title = "CONVERSATION STREAM"
-            yield switcher
+            yield ContentSwitcher(id="session-switcher")
 
             with Vertical(id="prompt-wrap"):
                 yield SlashPopup(id="slash-popup")

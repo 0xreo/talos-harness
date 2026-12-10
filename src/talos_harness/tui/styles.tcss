@@ -210,6 +210,10 @@ Screen.in-chat #landing-spacer {
     color: #ffffff;
 }
 
+.user-msg:hover {
+    background: #1e1e24;
+}
+
 .assistant-header {
     color: #a1a1aa;
     height: 1;

@@ -2,7 +2,6 @@ import os
 import random
 import re
 import subprocess
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -403,8 +402,7 @@ class MessageClicked(Message):
 class UserMessage(Static):
     def __init__(self, text: str, **kwargs: Any) -> None:
         self.msg_text = text
-        ts = datetime.now().strftime("%H:%M:%S")
-        body = f"[bold #5b8af5]You[/bold #5b8af5] [dim]{ts}[/dim]\n{text}"
+        body = f"[bold #5b8af5]You[/bold #5b8af5]\n{text}"
         super().__init__(body, classes="user-msg", **kwargs)
 
     def on_click(self, event: events.Click) -> None:

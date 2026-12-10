@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import tomllib
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal
@@ -46,6 +48,23 @@ class TabItem(Static):
         self.refresh()
 
 
+def _get_app_version() -> str:
+    """Return version from pyproject.toml in editable checkouts, else package metadata."""
+    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            with pyproject.open("rb") as f:
+                ver = tomllib.load(f).get("project", {}).get("version")
+            if isinstance(ver, str) and ver:
+                return f"v{ver}"
+        except Exception:
+            pass
+    try:
+        return f"v{version('talos-harness')}"
+    except PackageNotFoundError:
+        return "dev"
+
+
 class SessionTabBar(Horizontal):
     class NewTabRequested(Message):
         pass
@@ -53,11 +72,7 @@ class SessionTabBar(Horizontal):
     def compose(self) -> ComposeResult:
         with Horizontal(id="tabs-scroll-area"):
             yield Static("+", id="tab-add-btn", classes="tab-btn")
-        try:
-            ver = f"v{version('talos-harness')}"
-        except PackageNotFoundError:
-            ver = "dev"
-        yield Static(ver, id="tab-version")
+        yield Static(_get_app_version(), id="tab-version")
 
     def on_click(self, event) -> None:
         if getattr(event.widget, "id", None) == "tab-add-btn":
