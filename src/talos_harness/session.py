@@ -1,15 +1,36 @@
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from talos_harness.auth import _atomic_write_text
 
 
 def new_session_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def rewind(
+def rewind_step(
+    messages: list[dict[str, Any]],
+    checkpoints: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    ckpts = list(checkpoints or [])
+    if ckpts:
+        last_ckpt = dict(ckpts[-1])
+        step_shas = list(last_ckpt.get("steps") or [])
+        if step_shas:
+            target_sha = step_shas.pop()
+            if step_shas:
+                last_ckpt["steps"] = step_shas
+                ckpts[-1] = last_ckpt
+            else:
+                ckpts.pop()
+            return messages, ckpts, target_sha
+    return messages, ckpts, None
+
+
+def rewind_turns(
     messages: list[dict[str, Any]],
     steps: int = 1,
     checkpoints: list[dict[str, Any]] | None = None,
@@ -24,11 +45,60 @@ def rewind(
     drop_count = min(steps, len(user_idxs))
     cut_idx = user_idxs[-drop_count]
     target_tree_sha: str | None = None
-    if len(ckpts) >= drop_count:
+    if any("user_idx" in c for c in ckpts):
+        kept = [c for c in ckpts if c.get("user_idx", 0) < cut_idx]
+        dropped = [c for c in ckpts if c.get("user_idx", 0) >= cut_idx]
+        if dropped:
+            target_tree_sha = dropped[0].get("tree_sha")
+        ckpts = kept
+    elif len(ckpts) >= drop_count:
         target_tree_sha = ckpts[-drop_count].get("tree_sha")
         ckpts = ckpts[:-drop_count]
 
     return messages[:cut_idx], ckpts, target_tree_sha
+
+
+def rewind(
+    messages: list[dict[str, Any]],
+    steps: int = 1,
+    checkpoints: list[dict[str, Any]] | None = None,
+    step_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    if step_only:
+        res_msgs, res_ckpts, sha = rewind_step(messages, checkpoints)
+        if sha is not None:
+            return res_msgs, res_ckpts, sha
+    return rewind_turns(messages, steps=steps, checkpoints=checkpoints)
+
+
+def rebase_checkpoints(
+    old_len: int,
+    new_messages: list[dict[str, Any]],
+    checkpoints: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    ckpts = list(checkpoints or [])
+    if not ckpts:
+        return ckpts
+    new_len = len(new_messages)
+    shift = old_len - new_len
+    has_handoff = (
+        len(new_messages) > 1
+        and "<session-handoff>" in str(new_messages[1].get("content", ""))
+    )
+    if shift <= 0 and not has_handoff:
+        return ckpts
+    min_idx = 2 if has_handoff else 1
+    rebased: list[dict[str, Any]] = []
+    for c in ckpts:
+        if "user_idx" not in c:
+            rebased.append(c)
+            continue
+        new_idx = c["user_idx"] - max(0, shift)
+        if new_idx >= min_idx:
+            updated_c = dict(c)
+            updated_c["user_idx"] = new_idx
+            rebased.append(updated_c)
+    return rebased
 
 
 class SessionStore:
@@ -44,16 +114,20 @@ class SessionStore:
         messages: list[dict[str, Any]],
         model: str,
         checkpoints: list[dict[str, Any]] | None = None,
+        turn_telemetry: list[dict[str, Any]] | None = None,
     ) -> Path:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         path = self._path(session_id)
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
 
         created_at = now
+        existing_telemetry: list[dict[str, Any]] = []
         if path.is_file():
             try:
                 existing = json.loads(path.read_text(encoding="utf-8"))
                 created_at = existing.get("created_at", now)
+                if isinstance(existing.get("turn_telemetry"), list):
+                    existing_telemetry = existing["turn_telemetry"]
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -64,8 +138,9 @@ class SessionStore:
             "model": model,
             "messages": messages,
             "checkpoints": checkpoints if checkpoints is not None else [],
+            "turn_telemetry": turn_telemetry if turn_telemetry is not None else existing_telemetry,
         }
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _atomic_write_text(path, json.dumps(data, indent=2))
         return path
 
     def load(self, session_id: str) -> dict[str, Any]:
@@ -74,14 +149,23 @@ class SessionStore:
             raise FileNotFoundError(f"Session not found: {session_id}")
         data = json.loads(path.read_text(encoding="utf-8"))
         data.setdefault("checkpoints", [])
+        data.setdefault("turn_telemetry", [])
         return data
 
     def list_sessions(self, limit: int = 10) -> list[dict[str, Any]]:
         if not self.sessions_dir.is_dir():
             return []
 
-        summaries: list[dict[str, Any]] = []
+        candidates: list[tuple[float, Path]] = []
         for path in self.sessions_dir.glob("*.json"):
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        summaries: list[dict[str, Any]] = []
+        for _, path in candidates[: max(limit * 2, limit)]:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
@@ -102,12 +186,3 @@ class SessionStore:
 
         summaries.sort(key=lambda s: s["updated_at"], reverse=True)
         return summaries[:limit]
-
-    def is_stale(self, session_data: dict[str, Any], max_age_minutes: int = 60) -> bool:
-        updated_raw = session_data.get("updated_at")
-        if not updated_raw:
-            return True
-        updated_at = datetime.fromisoformat(updated_raw)
-        if updated_at.tzinfo is None:
-            updated_at = updated_at.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) - updated_at > timedelta(minutes=max_age_minutes)

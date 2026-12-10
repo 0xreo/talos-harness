@@ -133,7 +133,7 @@ Screen.in-chat #landing-spacer {
     height: auto;
 }
 
-#slash-popup {
+#slash-popup, #at-file-popup {
     display: none;
     height: auto;
     max-height: 10;
@@ -143,7 +143,8 @@ Screen.in-chat #landing-spacer {
     margin-bottom: 0;
 }
 
-#slash-popup > .option-list--option-highlighted {
+#slash-popup > .option-list--option-highlighted,
+#at-file-popup > .option-list--option-highlighted {
     background: #263448;
     color: #ffffff;
 }

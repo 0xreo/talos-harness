@@ -1,0 +1,328 @@
+import threading
+from dataclasses import replace as dc_replace
+from typing import TYPE_CHECKING, Any
+
+from textual import work
+from textual.app import SystemCommand
+from textual.screen import Screen
+from textual.widgets import OptionList, Static, TextArea
+
+from talos_harness.commands import handle_command
+from talos_harness.logs import get_logger
+from talos_harness.providers import invalidate_model_cache
+from talos_harness.tui.modals import (
+    ApprovalModal,
+    CommandPaletteModal,
+    ConnectKeyModal,
+    ModelSelectModal,
+    ProviderSelectModal,
+)
+from talos_harness.tui.tabs import SessionTabBar
+from talos_harness.tui.widgets import (
+    AtFilePopup,
+    PromptInput,
+    QuickActionsBox,
+    SlashPopup,
+    UserMessage,
+)
+
+if TYPE_CHECKING:
+    from talos_harness.checkpoints import CheckpointManager
+    from talos_harness.config import AgentConfig
+    from talos_harness.session import SessionStore
+    from talos_harness.tui.app import ActiveSession
+
+_log = get_logger("tui.actions")
+
+
+class TalosActionsMixin:
+    """User actions, slash-command dispatch, modal flows, and approval bridge for TalosApp."""
+
+    if TYPE_CHECKING:
+        active_session_id: str | None
+        sessions: dict[str, ActiveSession]
+        config: AgentConfig
+        store: SessionStore
+        checkpoints: CheckpointManager
+        _thread_id: int
+        _closing: bool
+
+        def query_one(self, *args: Any, **kwargs: Any) -> Any: ...
+        def push_screen(self, *args: Any, **kwargs: Any) -> Any: ...
+        def notify(self, *args: Any, **kwargs: Any) -> Any: ...
+        def exit(self, *args: Any, **kwargs: Any) -> Any: ...
+        def call_from_thread(self, *args: Any, **kwargs: Any) -> Any: ...
+        def call_later(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _active_session(self) -> ActiveSession: ...
+        def _active_scroll(self, session_id: str | None = None) -> Any: ...
+        def _rekey_session(self, sess: ActiveSession, new_id: str, new_title: str | None = None) -> None: ...
+        def _enter_chat_mode(self, session_id: str | None = None) -> None: ...
+        def _exit_chat_mode(self) -> None: ...
+        def _render_loaded_session(self, session_id: str | None = None, model: str | None = None) -> None: ...
+        def _append_to_chat(self, widget: Any, session_id: str | None = None) -> None: ...
+        def _append_note(self, text: str, session_id: str | None = None) -> None: ...
+        def _run_agent_turn(self, sess: ActiveSession) -> Any: ...
+        def _run_compact(self, sess: ActiveSession) -> Any: ...
+        def _handle_agent_event(self, event_type: str, data: dict[str, Any], session_id: str | None = None) -> None: ...
+
+    def get_system_commands(self, screen: Screen):
+        yield from super().get_system_commands(screen)  # type: ignore[misc]
+        yield SystemCommand("New session (/new)", "Start a fresh session", lambda: self.action_run_slash("/new"))
+        yield SystemCommand("List sessions (/sessions)", "Show saved sessions", lambda: self.action_run_slash("/sessions"))
+        yield SystemCommand("Compact context (/compact)", "Summarize older history", lambda: self.action_run_slash("/compact"))
+        yield SystemCommand("Rewind turn (/rewind)", "Undo the last user turn", lambda: self.action_run_slash("/rewind"))
+        yield SystemCommand("Show diff (/diff)", "Show file changes since session start", lambda: self.action_run_slash("/diff"))
+        yield SystemCommand("Show TODOs (/todos)", "Display current TODO list", lambda: self.action_run_slash("/todos"))
+        yield SystemCommand("Select model (/models)", "Switch active model", self.action_select_model)
+        yield SystemCommand("Connect provider (/connect)", "Add a provider API key", self.action_open_connect_provider)
+
+    def on_quick_actions_box_triggered(self, event: QuickActionsBox.Triggered) -> None:
+        if not event.prompt:
+            self.query_one("#prompt-input", PromptInput).focus()
+            return
+        if not self.config.api_key:
+            self.call_later(lambda: self.action_open_connect_provider(reopen_models=True))
+            return
+        self._handle_user_submission(event.prompt)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "prompt-input":
+            return
+        val = event.text_area.text
+        self.query_one("#slash-popup", SlashPopup).filter_commands(val)
+        before = (
+            event.text_area.text_before_cursor()
+            if isinstance(event.text_area, PromptInput)
+            else val
+        )
+        self.query_one("#at-file-popup", AtFilePopup).filter_files(before)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id != "slash-popup":
+            return
+        cmd = str(event.option.id or "")
+        popup = self.query_one("#slash-popup", SlashPopup)
+        popup.dismiss()
+        inp = self.query_one("#prompt-input", PromptInput)
+        inp.text = ""
+        if cmd:
+            self._handle_user_submission(cmd)
+
+    def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
+        self._handle_user_submission(event.text)
+
+    def action_run_slash(self, cmd: str) -> None:
+        self._handle_user_submission(cmd)
+
+    def action_open_commands(self) -> None:
+        def _on_cmd(cmd: str | None) -> None:
+            if cmd:
+                self._handle_user_submission(cmd)
+
+        self.push_screen(CommandPaletteModal(), _on_cmd)
+
+    def action_interrupt_turn(self) -> None:
+        if not self.active_session_id:
+            return
+        sess = self.sessions.get(self.active_session_id)
+        if sess is None or not sess.is_busy:
+            return
+        if sess.cancel_event is not None:
+            sess.cancel_event.set()
+        scroll = self._active_scroll(sess.id)
+        for ind in scroll.query("#thinking-indicator"):
+            ind.remove()
+        self._append_note("[dim]Interrupting...[/dim]", session_id=sess.id)
+
+    def action_select_model(self) -> None:
+        def _on_selected(choice: tuple[str, str] | None) -> None:
+            if not choice:
+                return
+            p_id, m_id = choice
+            try:
+                for s in self.sessions.values():
+                    s.agent.switch_model(p_id, m_id)
+                if self.active_session_id and self.active_session_id in self.sessions:
+                    active_cfg = self.sessions[self.active_session_id].agent.config
+                    self.config = dc_replace(active_cfg, default_headers=dict(active_cfg.default_headers))
+            except ValueError as e:
+                self.notify(str(e), severity="error")
+                return
+            self.query_one("#prompt-footer", Static).update(
+                f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
+            )
+            self.notify(f"Switched model to {m_id}")
+
+        self.push_screen(ModelSelectModal(), _on_selected)
+
+    def action_open_connect_provider(self, reopen_models: bool = False) -> None:
+        def _on_provider(provider_id: str | None) -> None:
+            if not provider_id:
+                if reopen_models:
+                    self.action_select_model()
+                return
+
+            def _on_key(saved: bool | None) -> None:
+                if saved:
+                    invalidate_model_cache()
+                    for s in self.sessions.values():
+                        s.agent.credential_pool.reload(provider_id)
+                    self.notify(f"Connected {provider_id}")
+                if reopen_models or saved:
+                    self.action_select_model()
+
+            self.push_screen(ConnectKeyModal(provider_id), _on_key)
+
+        self.push_screen(ProviderSelectModal(), _on_provider)
+
+    def _handle_user_submission(self, text: str) -> None:
+        if text.strip() == "/models":
+            self.action_select_model()
+            return
+        if text.strip() == "/connect":
+            self.action_open_connect_provider()
+            return
+
+        sess = self._active_session()
+        if sess.is_busy:
+            self.notify("Current tab is busy. Press Esc to interrupt or switch tabs.", severity="warning")
+            return
+
+        if text.strip() == "/compact":
+            self._enter_chat_mode(sess.id)
+            self._run_compact(sess)
+            return
+
+        if text.startswith("/"):
+            cmd_name = text.strip().split()[0]
+            if cmd_name in ("/install-skill", "/diff", "/sessions"):
+                self._enter_chat_mode(sess.id)
+                self._run_command_async(sess, text)
+                return
+
+            result = handle_command(
+                text,
+                sess.id,
+                sess.messages,
+                sess.agent,
+                self.store,
+                checkpoints=self.checkpoints,
+                turn_checkpoints=sess.turn_checkpoints,
+            )
+            if result.handled:
+                if result.messages is not None:
+                    sess.messages = result.messages
+                if result.checkpoints is not None:
+                    sess.turn_checkpoints = result.checkpoints
+                if result.turn_telemetry is not None:
+                    sess.turn_telemetry = result.turn_telemetry
+                if result.should_exit:
+                    self.exit()
+                    return
+
+                if cmd_name in ("/new", "/clear"):
+                    sess.tool_cards.clear()
+                    sess.turn_telemetry.clear()
+                    sess.title = "New Session"
+                    if result.session_id:
+                        self._rekey_session(sess, result.session_id, new_title="New Session")
+                    else:
+                        self._active_scroll(sess.id).remove_children()
+                    self._exit_chat_mode()
+                    return
+                if cmd_name == "/resume":
+                    if result.session_id and result.session_id != sess.id:
+                        user_msgs = [m for m in sess.messages if m.get("role") == "user"]
+                        title = "Resumed"
+                        if user_msgs:
+                            words = str(user_msgs[0].get("content", "")).strip().split()
+                            if words:
+                                title = " ".join(words[:3]).capitalize()
+                        sess.title = title
+                        self._rekey_session(sess, result.session_id, new_title=title)
+                    self._render_loaded_session(
+                        session_id=sess.id,
+                        model=sess.agent.config.model,
+                    )
+                elif cmd_name == "/rewind":
+                    self._render_loaded_session(
+                        session_id=sess.id,
+                        model=sess.agent.config.model,
+                    )
+                else:
+                    self._enter_chat_mode(sess.id)
+
+                if result.output:
+                    self._append_note(result.output, session_id=sess.id)
+                return
+
+        self._enter_chat_mode(sess.id)
+        self._append_to_chat(UserMessage(text), session_id=sess.id)
+        sess.messages.append({"role": "user", "content": text})
+        self._run_agent_turn(sess)
+
+    @work(thread=True)
+    def _run_command_async(self, sess: "ActiveSession", text: str) -> None:
+        if sess.is_busy:
+            return
+        sess.is_busy = True
+        self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, True)
+        cmd_name = text.strip().split()[0]
+        try:
+            result = handle_command(
+                text,
+                sess.id,
+                sess.messages,
+                sess.agent,
+                self.store,
+                checkpoints=self.checkpoints,
+                turn_checkpoints=sess.turn_checkpoints,
+            )
+            if result.messages is not None:
+                sess.messages = result.messages
+            if result.checkpoints is not None:
+                sess.turn_checkpoints = result.checkpoints
+            if cmd_name == "/install-skill":
+                count = len(sess.agent.skill_manager.skills)
+                label = "skill" if count == 1 else "skills"
+                self.call_from_thread(
+                    lambda: self.query_one("#footer-left", Static).update(
+                        f"[green]●[/green] {count} {label}"
+                    )
+                )
+            if result.output:
+                self.call_from_thread(self._append_note, result.output, sess.id)
+        except Exception as e:
+            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)}, sess.id)
+        finally:
+            sess.is_busy = False
+            self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, False)
+
+    def _approval_bridge(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
+        if threading.get_ident() == self._thread_id or self._closing:
+            return "no"
+        done = threading.Event()
+        result = ["no"]
+
+        def _on_dismiss(choice: str | None) -> None:
+            result[0] = choice or "no"
+            done.set()
+
+        modal = ApprovalModal(tool_name, args, reason)
+        self.call_from_thread(
+            self.push_screen,
+            modal,
+            _on_dismiss,
+        )
+        while not done.wait(timeout=0.2):
+            if self._closing or any(
+                s.cancel_event is not None and s.cancel_event.is_set()
+                for s in self.sessions.values()
+            ):
+                if not self._closing:
+                    try:
+                        self.call_from_thread(modal.dismiss, "no")
+                    except Exception as e:
+                        _log.debug("Dismissing cancelled approval modal: %s", e)
+                return "no"
+        return result[0]

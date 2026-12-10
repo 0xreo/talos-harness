@@ -1,16 +1,47 @@
+import base64
 import fnmatch
+import mimetypes
+import os
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from talos_harness.context import ContextManager
-from talos_harness.sandbox import ShellInfo, run_sandboxed
-from talos_harness.skills import Skill, SkillManager, read_skill
+from talos_harness.diagnostics import check_file_diagnostics
+from talos_harness.patch_tools import (
+    apply_patch,
+    extract_patch_paths,
+    str_replace,
+)
+from talos_harness.path_utils import _format_diff_snippet, _resolve_path
+from talos_harness.sandbox import BackgroundJobRegistry, ShellInfo, run_sandboxed
+from talos_harness.skills import SkillManager
 from talos_harness.todos import TodoItem, TodoManager
+from talos_harness.web_tools import web_fetch, web_search
+
+__all__ = [
+    "IGNORE_DIRS",
+    "Tool",
+    "apply_patch",
+    "create_default_tools",
+    "create_read_skill_tool",
+    "create_task_tool",
+    "create_todo_tool",
+    "extract_patch_paths",
+    "glob_files",
+    "grep_files",
+    "read_file",
+    "run_shell",
+    "str_replace",
+    "web_fetch",
+    "web_search",
+    "write_file",
+]
 
 IGNORE_DIRS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__",
@@ -49,9 +80,20 @@ def run_shell(
     timeout: int = 30,
     sandbox_enabled: bool = True,
     shell: ShellInfo | None = None,
+    cancel_event: threading.Event | None = None,
+    job_registry: BackgroundJobRegistry | None = None,
+    background: bool = False,
 ) -> str:
     if sandbox_enabled:
-        return run_sandboxed(command, cwd, timeout=timeout, shell=shell)
+        return run_sandboxed(
+            command,
+            cwd,
+            timeout=timeout,
+            shell=shell,
+            cancel_event=cancel_event,
+            job_registry=job_registry,
+            background=background,
+        )
 
     try:
         result = subprocess.run(
@@ -75,12 +117,30 @@ def run_shell(
     return output or "(no output)"
 
 
-def _resolve_path(path: str, cwd: Path) -> Path:
-    base = cwd.resolve()
-    target = (base / path).resolve()
-    if not target.is_relative_to(base):
-        raise ValueError(f"Path '{path}' is outside the workspace directory")
-    return target
+def write_file(
+    path: str,
+    content: str,
+    cwd: Path,
+    context: ContextManager | None = None,
+) -> str:
+    target = _resolve_path(path, cwd, for_write=True)
+    before = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    if context is not None:
+        context.record_file(target)
+    msg = f"Wrote {len(content)} characters to {path}"
+    diff = _format_diff_snippet(path, before, content)
+    diag = check_file_diagnostics(target)
+    if diff:
+        msg += diff
+    if diag:
+        msg += f"\n{diag}"
+    return msg
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 
 def read_file(
@@ -93,6 +153,14 @@ def read_file(
     target = _resolve_path(path, cwd)
     if not target.is_file():
         return f"Error: file not found: {path}"
+    if target.suffix.lower() in IMAGE_EXTS:
+        size = target.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            return f"Error: image '{path}' exceeds {MAX_IMAGE_BYTES // (1024 * 1024)}MB limit."
+        mime, _ = mimetypes.guess_type(target.name)
+        mime = mime or "image/png"
+        b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+        return f"__TALOS_IMAGE__:{mime}:{b64}:{path}"
     if _is_binary(target):
         return f"Error: {path} appears to be a binary file."
 
@@ -119,6 +187,16 @@ def read_file(
     return f"{header}\n{body}{footer}"
 
 
+def _glob_match(rel_posix: str, pat: str) -> bool:
+    if fnmatch.fnmatch(rel_posix, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
+        return True
+    if "/**/" in pat and fnmatch.fnmatch(rel_posix, pat.replace("/**/", "/")):
+        return True
+    return False
+
+
 def glob_files(
     pattern: str,
     cwd: Path,
@@ -130,19 +208,31 @@ def glob_files(
         return f"Error: directory not found: {path}"
 
     root = cwd.resolve()
+    pat = pattern.replace("\\", "/").lstrip("./")
+    top_only = "/" not in pat and "**" not in pat
     matches: list[Path] = []
-    for p in base.glob(pattern):
-        if not p.is_file():
-            continue
-        rel_parts = p.relative_to(root).parts if p.is_relative_to(root) else p.parts
-        if any(part in IGNORE_DIRS for part in rel_parts):
-            continue
-        matches.append(p)
+    for dp, dns, fns in os.walk(base):
+        if top_only:
+            dns.clear()
+        else:
+            dns[:] = [d for d in dns if d not in IGNORE_DIRS]
+        dp_path = Path(dp)
+        for fn in fns:
+            p = dp_path / fn
+            rel_base = p.relative_to(base).as_posix()
+            if _glob_match(rel_base, pat):
+                matches.append(p)
 
     if not matches:
         return "No matching files found."
 
-    matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    def _safe_mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    matches.sort(key=_safe_mtime, reverse=True)
     extra = max(0, len(matches) - max_results)
     shown = [
         (p.relative_to(root) if p.is_relative_to(root) else p).as_posix()
@@ -168,6 +258,8 @@ def grep_files(
     rg_bin = shutil.which("rg")
     if rg_bin:
         cmd = [rg_bin, "--line-number", "--no-heading", "--color=never"]
+        for d in sorted(IGNORE_DIRS):
+            cmd += ["--glob", f"!{d}/**"]
         if case_insensitive:
             cmd.append("-i")
         if include:
@@ -204,14 +296,18 @@ def grep_files(
         return f"Error: invalid regex '{pattern}': {e}"
 
     root = cwd.resolve()
-    files = [base] if base.is_file() else list(base.rglob("*"))
+    files: list[Path] = []
+    if base.is_file():
+        files = [base]
+    else:
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in IGNORE_DIRS]
+            for fn in fns:
+                files.append(Path(dp) / fn)
     hits: list[str] = []
 
     for f in files:
         if not f.is_file():
-            continue
-        rel_parts = f.relative_to(root).parts if f.is_relative_to(root) else f.parts
-        if any(part in IGNORE_DIRS for part in rel_parts):
             continue
         if include and not fnmatch.fnmatch(f.name, include):
             continue
@@ -228,48 +324,7 @@ def grep_files(
     return "\n".join(hits) or "No matches found."
 
 
-def write_file(
-    path: str,
-    content: str,
-    cwd: Path,
-    context: ContextManager | None = None,
-) -> str:
-    target = _resolve_path(path, cwd)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    if context is not None:
-        context.record_file(target)
-    return f"Wrote {len(content)} characters to {path}"
-
-
-def str_replace(
-    path: str,
-    old_str: str,
-    new_str: str,
-    cwd: Path,
-    allow_multi_edit: bool = False,
-    context: ContextManager | None = None,
-) -> str:
-    target = _resolve_path(path, cwd)
-    if not target.is_file():
-        return f"Error: file not found: {path}"
-
-    content = target.read_text(encoding="utf-8")
-    count = content.count(old_str)
-
-    if count == 0:
-        return f"Error: old_str not found in {path}."
-    if count > 1 and not allow_multi_edit:
-        return (
-            f"Error: old_str matched {count} times in {path}. "
-            "Include more surrounding lines to make it unique, or set allow_multi_edit=True."
-        )
-
-    updated = content.replace(old_str, new_str)
-    target.write_text(updated, encoding="utf-8")
-    if context is not None:
-        context.record_file(target)
-    return f"Replaced {count} occurrence(s) in {path}."
+# Patching & web helpers live in patch_tools.py and web_tools.py (re-exported above).
 
 
 def create_default_tools(
@@ -277,6 +332,8 @@ def create_default_tools(
     context: ContextManager | None = None,
     sandbox_enabled: bool = True,
     shell: ShellInfo | None = None,
+    job_registry: BackgroundJobRegistry | None = None,
+    get_cancel_event: Callable[[], threading.Event | None] | None = None,
 ) -> list[Tool]:
     bash_tool = Tool(
         name="bash",
@@ -288,14 +345,21 @@ def create_default_tools(
                     "type": "string",
                     "description": "The shell command to execute.",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run command in the background and return a job_id immediately.",
+                },
             },
             "required": ["command"],
         },
-        fn=lambda command: run_shell(
+        fn=lambda command, background=False: run_shell(
             command,
             cwd=workspace_dir,
             sandbox_enabled=sandbox_enabled,
             shell=shell,
+            cancel_event=get_cancel_event() if get_cancel_event else None,
+            job_registry=job_registry,
+            background=background,
         ),
     )
 
@@ -437,7 +501,86 @@ def create_default_tools(
         ),
     )
 
-    return [bash_tool, read_file_tool, glob_tool, grep_tool, write_file_tool, str_replace_tool]
+    apply_patch_tool = Tool(
+        name="apply_patch",
+        description=(
+            "Apply an atomic multi-file patch using '*** Begin Patch' / "
+            "'*** Update File:' / '*** Add File:' / '*** Delete File:' / '*** End Patch'."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "patch_text": {
+                    "type": "string",
+                    "description": "The full patch text.",
+                },
+            },
+            "required": ["patch_text"],
+        },
+        fn=lambda patch_text: apply_patch(patch_text, cwd=workspace_dir, context=context),
+    )
+
+    web_fetch_tool = Tool(
+        name="web_fetch",
+        description="Fetch and extract readable text from an http/https URL.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Target http/https URL."},
+                "max_chars": {"type": "integer", "description": "Max characters to return (default 12000)."},
+            },
+            "required": ["url"],
+        },
+        fn=lambda url, max_chars=12_000: web_fetch(url, max_chars=max_chars),
+        read_only=True,
+    )
+
+    web_search_tool = Tool(
+        name="web_search",
+        description="Search the web and return matching titles and URLs.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query string."},
+                "max_results": {"type": "integer", "description": "Max results (default 5)."},
+            },
+            "required": ["query"],
+        },
+        fn=lambda query, max_results=5: web_search(query, max_results=max_results),
+        read_only=True,
+    )
+
+    tools = [
+        bash_tool,
+        read_file_tool,
+        glob_tool,
+        grep_tool,
+        write_file_tool,
+        str_replace_tool,
+        apply_patch_tool,
+        web_fetch_tool,
+        web_search_tool,
+    ]
+    if job_registry is not None:
+        tools.append(
+            Tool(
+                name="job_output",
+                description="Inspect status and recent output of a background shell job.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "job_id": {
+                            "type": "string",
+                            "description": "The background job_id returned by bash.",
+                        },
+                    },
+                    "required": ["job_id"],
+                },
+                fn=job_registry.get_output,
+                read_only=True,
+            )
+        )
+    return tools
 
 
 def create_read_skill_tool(skill_manager: SkillManager) -> Tool:
@@ -458,25 +601,6 @@ def create_read_skill_tool(skill_manager: SkillManager) -> Tool:
             "required": ["name"],
         },
         fn=skill_manager.read_skill,
-        read_only=True,
-    )
-
-
-def create_skill_tool(skills: dict[str, Skill]) -> Tool:
-    return Tool(
-        name="read_skill",
-        description="Load the full instructions for an available skill by name.",
-        parameters={
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "The name of the skill to load.",
-                },
-            },
-            "required": ["name"],
-        },
-        fn=lambda name: read_skill(name, skills),
         read_only=True,
     )
 

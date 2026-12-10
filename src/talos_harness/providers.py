@@ -1,19 +1,31 @@
+import hashlib
 import json
 import os
+import threading
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
+
+from talos_harness.logs import get_logger
+
+_log = get_logger("providers")
+
 MODELS_DEV_URL = "https://models.dev/api.json"
 MODELS_CACHE_FILE = Path.home() / ".talos" / "models_cache.json"
 DISCOVERED_CACHE_FILE = Path.home() / ".talos" / "discovered_cache.json"
+CUSTOM_PROVIDERS_FILE = Path.home() / ".talos" / "providers.json"
 CACHE_TTL_SECONDS = 86400
 DISCOVERED_TTL_SECONDS = 3600
 
+_CACHE_LOCK = threading.Lock()
 _DISCOVERED_CACHE: list[tuple[str, list["ModelSpec"]]] | None = None
+_DISCOVERED_FINGERPRINT: str = ""
+_REGISTRY_CACHE: dict[str, Any] | None = None
+_CUSTOM_MODELS: dict[str, list["ModelSpec"]] = {}
 
 
 @dataclass
@@ -35,7 +47,7 @@ class ProviderSpec:
     default_headers: dict[str, str] = field(default_factory=dict)
 
 
-PROVIDERS: dict[str, ProviderSpec] = {
+BUILTIN_PROVIDERS: dict[str, ProviderSpec] = {
     "openrouter": ProviderSpec(
         id="openrouter",
         name="OpenRouter",
@@ -70,7 +82,72 @@ PROVIDERS: dict[str, ProviderSpec] = {
         base_url="https://models.inference.ai.azure.com",
         env_var="GITHUB_TOKEN",
     ),
+    "anthropic": ProviderSpec(
+        id="anthropic",
+        name="Anthropic",
+        base_url="https://api.anthropic.com/v1",
+        env_var="ANTHROPIC_API_KEY",
+    ),
 }
+
+PROVIDERS: dict[str, ProviderSpec] = dict(BUILTIN_PROVIDERS)
+
+
+def reload_custom_providers() -> dict[str, ProviderSpec]:
+    """Load user-defined OpenAI-compatible providers from ~/.talos/providers.json."""
+    PROVIDERS.clear()
+    PROVIDERS.update(BUILTIN_PROVIDERS)
+    _CUSTOM_MODELS.clear()
+    if not CUSTOM_PROVIDERS_FILE.is_file():
+        return PROVIDERS
+    try:
+        raw = json.loads(CUSTOM_PROVIDERS_FILE.read_text(encoding="utf-8"))
+        entries = raw.get("providers", raw) if isinstance(raw, dict) else {}
+        if not isinstance(entries, dict):
+            return PROVIDERS
+        for pid, cfg in entries.items():
+            if not isinstance(pid, str) or not isinstance(cfg, dict):
+                continue
+            base_url = str(cfg.get("base_url") or "").strip()
+            if not base_url:
+                continue
+            name = str(cfg.get("name") or pid).strip()
+            env_var = str(cfg.get("env_var") or f"{pid.upper()}_API_KEY").strip()
+            headers = cfg.get("default_headers")
+            default_headers = {str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}
+            PROVIDERS[pid] = ProviderSpec(
+                id=pid,
+                name=name,
+                base_url=base_url.rstrip("/"),
+                env_var=env_var,
+                default_headers=default_headers,
+            )
+            models_raw = cfg.get("models")
+            if isinstance(models_raw, list):
+                custom_specs: list[ModelSpec] = []
+                for item in models_raw:
+                    if isinstance(item, str) and item.strip():
+                        custom_specs.append(ModelSpec(id=item.strip(), name=item.strip(), provider_id=pid))
+                    elif isinstance(item, dict) and item.get("id"):
+                        mid = str(item["id"]).strip()
+                        custom_specs.append(
+                            ModelSpec(
+                                id=mid,
+                                name=str(item.get("name") or mid),
+                                provider_id=pid,
+                                context_window=str(item.get("context_window") or ""),
+                                capabilities=list(item.get("capabilities") or ["Text", "Tools"]),
+                                is_free=bool(item.get("is_free", False)),
+                            )
+                        )
+                if custom_specs:
+                    _CUSTOM_MODELS[pid] = custom_specs
+    except Exception as e:
+        _log.warning("Failed reading custom providers from %s: %s", CUSTOM_PROVIDERS_FILE, e)
+    return PROVIDERS
+
+
+reload_custom_providers()
 
 
 def detect_provider_from_base_url(base_url: str) -> str | None:
@@ -95,28 +172,45 @@ def _fmt_ctx(tokens: int | None) -> str:
 
 
 def load_models_dev_registry() -> dict[str, Any]:
+    global _REGISTRY_CACHE
+    with _CACHE_LOCK:
+        if _REGISTRY_CACHE is not None:
+            return _REGISTRY_CACHE
+
     if MODELS_CACHE_FILE.exists():
         try:
             age = time.time() - MODELS_CACHE_FILE.stat().st_mtime
             if age < CACHE_TTL_SECONDS:
-                return json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+                data = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    with _CACHE_LOCK:
+                        _REGISTRY_CACHE = data
+                    return data
+        except Exception as e:
+            _log.warning("Failed reading models cache: %s", e)
 
     try:
-        req = urllib.request.Request(MODELS_DEV_URL, headers={"User-Agent": "talos-harness"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        with httpx.Client(timeout=6.0, headers={"User-Agent": "talos-harness"}) as hc:
+            resp = hc.get(MODELS_DEV_URL)
+            resp.raise_for_status()
+            data = resp.json()
         if isinstance(data, dict):
             MODELS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
             MODELS_CACHE_FILE.write_text(json.dumps(data), encoding="utf-8")
+            with _CACHE_LOCK:
+                _REGISTRY_CACHE = data
             return data
-    except Exception:
+    except Exception as e:
+        _log.warning("Failed fetching models.dev registry: %s", e)
         if MODELS_CACHE_FILE.exists():
             try:
-                return json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+                data = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    with _CACHE_LOCK:
+                        _REGISTRY_CACHE = data
+                    return data
+            except Exception as e2:
+                _log.warning("Failed reading stale models cache: %s", e2)
     return {}
 
 
@@ -151,7 +245,7 @@ def _build_spec_from_item(
         return None
 
     reg = _lookup_registry_meta(registry, provider_id, model_id)
-    name = str(item.get("name") or reg.get("name") or model_id)
+    name = str(item.get("name") or item.get("display_name") or reg.get("name") or model_id)
 
     ctx_tokens = (
         item.get("context_length")
@@ -198,16 +292,25 @@ def discover_provider_models(
     if not url_base:
         return []
 
-    headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "talos-harness"}
+    if provider_id == "anthropic":
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "talos-harness",
+        }
+    else:
+        headers = {"Authorization": f"Bearer {api_key}", "User-Agent": "talos-harness"}
     if spec and spec.default_headers:
         headers.update(spec.default_headers)
 
     try:
-        req = urllib.request.Request(f"{url_base}/models", headers=headers)
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return []
+        with httpx.Client(timeout=8.0, headers=headers) as hc:
+            resp = hc.get(f"{url_base}/models")
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception as e:
+        _log.warning("Model discovery failed for %s: %s", provider_id, e)
+        return list(_CUSTOM_MODELS.get(provider_id, []))
 
     raw_items = payload.get("data", []) if isinstance(payload, dict) else payload
     if not isinstance(raw_items, list):
@@ -225,45 +328,80 @@ def discover_provider_models(
             models.append(ms)
 
     models.sort(key=lambda m: m.name.lower())
+    if not models and provider_id in _CUSTOM_MODELS:
+        return list(_CUSTOM_MODELS[provider_id])
     return models
 
 
+def _connected_fingerprint() -> str:
+    reload_custom_providers()
+    from talos_harness.auth import load_auth
+
+    auth_data = load_auth()
+    parts = [
+        p.id
+        for p in PROVIDERS.values()
+        if os.getenv(p.env_var) or auth_data.get(p.id)
+    ]
+    env_base = os.getenv("LLM_BASE_URL", "")
+    env_key = os.getenv("LLM_API_KEY", "")
+    if env_base and env_key and detect_provider_from_base_url(env_base) is None:
+        parts.append(f"custom:{env_base}")
+    return hashlib.sha256("|".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+
+
 def invalidate_model_cache() -> None:
-    global _DISCOVERED_CACHE
-    _DISCOVERED_CACHE = None
+    global _DISCOVERED_CACHE, _DISCOVERED_FINGERPRINT
+    with _CACHE_LOCK:
+        _DISCOVERED_CACHE = None
+        _DISCOVERED_FINGERPRINT = ""
     DISCOVERED_CACHE_FILE.unlink(missing_ok=True)
 
 
 def get_cached_models() -> list[tuple[str, list[ModelSpec]]] | None:
-    global _DISCOVERED_CACHE
-    if _DISCOVERED_CACHE is not None:
-        return _DISCOVERED_CACHE
+    global _DISCOVERED_CACHE, _DISCOVERED_FINGERPRINT
+    fp = _connected_fingerprint()
+    with _CACHE_LOCK:
+        if _DISCOVERED_CACHE is not None and _DISCOVERED_FINGERPRINT == fp:
+            return _DISCOVERED_CACHE
 
     if DISCOVERED_CACHE_FILE.exists():
         try:
             age = time.time() - DISCOVERED_CACHE_FILE.stat().st_mtime
             if age < DISCOVERED_TTL_SECONDS:
                 raw = json.loads(DISCOVERED_CACHE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if raw.get("fingerprint") != fp:
+                        return None
+                    groups_raw = raw.get("groups", [])
+                elif isinstance(raw, list):
+                    groups_raw = raw
+                else:
+                    return None
                 parsed = [
                     (group["provider"], [ModelSpec(**m) for m in group["models"]])
-                    for group in raw
+                    for group in groups_raw
                 ]
-                _DISCOVERED_CACHE = parsed
+                with _CACHE_LOCK:
+                    _DISCOVERED_CACHE = parsed
+                    _DISCOVERED_FINGERPRINT = fp
                 return parsed
-        except Exception:
-            pass
+        except Exception as e:
+            _log.warning("Failed reading discovered model cache: %s", e)
     return None
 
 
 def discover_all_connected_models(force: bool = False) -> list[tuple[str, list[ModelSpec]]]:
-    global _DISCOVERED_CACHE
+    global _DISCOVERED_CACHE, _DISCOVERED_FINGERPRINT
     if not force:
         cached = get_cached_models()
         if cached is not None:
             return cached
 
+    reload_custom_providers()
     from talos_harness.auth import get_credential
 
+    fp = _connected_fingerprint()
     registry = load_models_dev_registry()
     tasks: list[tuple[str, str, str, str | None]] = []
 
@@ -275,7 +413,7 @@ def discover_all_connected_models(force: bool = False) -> list[tuple[str, list[M
     env_base = os.getenv("LLM_BASE_URL", "")
     env_key = os.getenv("LLM_API_KEY", "")
     if env_base and env_key and detect_provider_from_base_url(env_base) is None:
-        tasks.append(("Configured (.env)", "custom", env_key, env_base))
+        tasks.append(("Configured (env)", "custom", env_key, env_base))
 
     grouped: list[tuple[str, list[ModelSpec]]] = []
     if tasks:
@@ -289,28 +427,88 @@ def discover_all_connected_models(force: bool = False) -> list[tuple[str, list[M
                 if models:
                     grouped.append((label, models))
 
-    _DISCOVERED_CACHE = grouped
-    try:
-        DISCOVERED_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        serialized = [
-            {
-                "provider": label,
-                "models": [
+    if grouped or not tasks:
+        with _CACHE_LOCK:
+            _DISCOVERED_CACHE = grouped
+            _DISCOVERED_FINGERPRINT = fp
+        try:
+            DISCOVERED_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                "fingerprint": fp,
+                "groups": [
                     {
-                        "id": m.id,
-                        "name": m.name,
-                        "provider_id": m.provider_id,
-                        "context_window": m.context_window,
-                        "capabilities": m.capabilities,
-                        "is_free": m.is_free,
+                        "provider": label,
+                        "models": [
+                            {
+                                "id": m.id,
+                                "name": m.name,
+                                "provider_id": m.provider_id,
+                                "context_window": m.context_window,
+                                "capabilities": m.capabilities,
+                                "is_free": m.is_free,
+                            }
+                            for m in models
+                        ],
                     }
-                    for m in models
+                    for label, models in grouped
                 ],
             }
-            for label, models in grouped
-        ]
-        DISCOVERED_CACHE_FILE.write_text(json.dumps(serialized), encoding="utf-8")
-    except Exception:
-        pass
+            DISCOVERED_CACHE_FILE.write_text(json.dumps(serialized), encoding="utf-8")
+        except Exception as e:
+            _log.warning("Failed writing discovered model cache: %s", e)
 
     return grouped
+
+
+def _parse_ctx_str(ctx_str: str) -> int | None:
+    s = ctx_str.strip().upper()
+    if not s:
+        return None
+    try:
+        if s.endswith("M"):
+            return int(float(s[:-1]) * 1_000_000)
+        if s.endswith("K"):
+            return int(float(s[:-1]) * 1_000)
+        return int(s)
+    except ValueError:
+        return None
+
+
+def lookup_context_window(provider_id: str, model_id: str) -> int | None:
+    global _REGISTRY_CACHE
+    cached = get_cached_models()
+    if cached:
+        for _, specs in cached:
+            for s in specs:
+                if s.provider_id == provider_id and s.id == model_id and s.context_window:
+                    parsed = _parse_ctx_str(s.context_window)
+                    if parsed:
+                        return parsed
+
+    with _CACHE_LOCK:
+        reg = _REGISTRY_CACHE
+    if reg is None and MODELS_CACHE_FILE.exists():
+        try:
+            reg = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(reg, dict):
+                with _CACHE_LOCK:
+                    _REGISTRY_CACHE = reg
+        except Exception as e:
+            _log.warning("Failed reading models cache for context lookup: %s", e)
+            reg = None
+    if isinstance(reg, dict):
+        meta = _lookup_registry_meta(reg, provider_id, model_id)
+        ctx = (meta.get("limit", {}) or {}).get("context")
+        if isinstance(ctx, (int, float)) and ctx > 0:
+            return int(ctx)
+    return None
+
+
+def get_default_model(provider_id: str) -> str:
+    cached = get_cached_models()
+    if cached:
+        for _, specs in cached:
+            for s in specs:
+                if s.provider_id == provider_id:
+                    return s.id
+    return ""

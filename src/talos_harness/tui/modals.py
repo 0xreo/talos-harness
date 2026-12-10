@@ -1,8 +1,8 @@
-import os
 from typing import Any
 
 from textual import events, work
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Static
@@ -27,6 +27,39 @@ def _move_option_highlight(opt_list: OptionList, delta: int) -> None:
         if not opt_list.get_option_at_index(idx).disabled:
             opt_list.highlighted = idx
             return
+
+
+def _handle_filter_list_key(
+    modal: ModalScreen[Any],
+    event: events.Key,
+    opt_list: OptionList,
+    filter_id: str,
+    on_pick: Any,
+    on_move: Any = None,
+) -> bool:
+    if event.key == "down":
+        _move_option_highlight(opt_list, 1)
+        if on_move is not None:
+            on_move(opt_list.highlighted)
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key == "up":
+        _move_option_highlight(opt_list, -1)
+        if on_move is not None:
+            on_move(opt_list.highlighted)
+        event.prevent_default()
+        event.stop()
+        return True
+    if event.key == "enter" and modal.focused and modal.focused.id == filter_id:
+        if opt_list.highlighted is not None:
+            opt = opt_list.get_option_at_index(opt_list.highlighted)
+            if not opt.disabled and opt.id:
+                on_pick(str(opt.id))
+                event.prevent_default()
+                event.stop()
+                return True
+    return False
 
 
 class ApprovalModal(ModalScreen[str]):
@@ -168,21 +201,7 @@ class ProviderSelectModal(ModalScreen[str | None]):
 
     def on_key(self, event: events.Key) -> None:
         opt_list = self.query_one("#provider-list", OptionList)
-        if event.key == "down":
-            _move_option_highlight(opt_list, 1)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "up":
-            _move_option_highlight(opt_list, -1)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "enter" and self.focused and self.focused.id == "provider-filter":
-            if opt_list.highlighted is not None:
-                opt = opt_list.get_option_at_index(opt_list.highlighted)
-                if not opt.disabled and opt.id:
-                    self.dismiss(str(opt.id))
-                    event.prevent_default()
-                    event.stop()
+        _handle_filter_list_key(self, event, opt_list, "provider-filter", self.dismiss)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "provider-filter":
@@ -221,8 +240,8 @@ class ModelSelectModal(ModalScreen[tuple[str, str] | None]):
     """
 
     BINDINGS = [
-        ("ctrl+a", "connect", "Connect Provider"),
-        ("escape", "dismiss_none", "Close"),
+        Binding("ctrl+a", "connect", "Connect Provider", priority=True),
+        Binding("escape", "dismiss_none", "Close"),
     ]
 
     def __init__(self) -> None:
@@ -306,59 +325,49 @@ class ModelSelectModal(ModalScreen[tuple[str, str] | None]):
             opt_list.add_option(Option("[dim]No matching models[/dim]", disabled=True))
             footer.update("")
 
-    def _update_footer_for_index(self, index: int | None) -> None:
-        if index is None:
-            return
-        opt_list = self.query_one("#model-list", OptionList)
-        opt = opt_list.get_option_at_index(index)
-        if not opt.id:
-            return
-        spec = self.all_models.get(str(opt.id))
+    def _format_model_meta(self, option_id: str) -> str:
+        spec = self.all_models.get(option_id)
         if not spec:
-            return
+            return ""
         parts = [spec.id]
         if spec.context_window:
             parts.append(spec.context_window)
         if spec.capabilities:
             parts.append(", ".join(spec.capabilities))
-        self.query_one("#meta-footer", Static).update(f"[dim]{' · '.join(parts)}[/dim]")
+        return f"[dim]{' · '.join(parts)}[/dim]"
+
+    def _update_footer_for_index(self, index: int | None) -> None:
+        if index is None:
+            return
+        opt = self.query_one("#model-list", OptionList).get_option_at_index(index)
+        if opt.id:
+            if text := self._format_model_meta(str(opt.id)):
+                self.query_one("#meta-footer", Static).update(text)
 
     def on_key(self, event: events.Key) -> None:
+        if event.key == "ctrl+a":
+            event.prevent_default()
+            event.stop()
+            self.action_connect()
+            return
         opt_list = self.query_one("#model-list", OptionList)
-        if event.key == "down":
-            _move_option_highlight(opt_list, 1)
-            self._update_footer_for_index(opt_list.highlighted)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "up":
-            _move_option_highlight(opt_list, -1)
-            self._update_footer_for_index(opt_list.highlighted)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "enter" and self.focused and self.focused.id == "filter-input":
-            if opt_list.highlighted is not None:
-                opt = opt_list.get_option_at_index(opt_list.highlighted)
-                if not opt.disabled and opt.id:
-                    p_id, m_id = str(opt.id).split(":", 1)
-                    self.dismiss((p_id, m_id))
-                    event.prevent_default()
-                    event.stop()
+        _handle_filter_list_key(
+            self,
+            event,
+            opt_list,
+            "filter-input",
+            lambda oid: self.dismiss(tuple(oid.split(":", 1))),  # type: ignore[arg-type]
+            on_move=self._update_footer_for_index,
+        )
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "filter-input":
             self._populate_list(event.value)
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        if not event.option.id:
-            return
-        spec = self.all_models.get(str(event.option.id))
-        if spec:
-            parts = [spec.id]
-            if spec.context_window:
-                parts.append(spec.context_window)
-            if spec.capabilities:
-                parts.append(", ".join(spec.capabilities))
-            self.query_one("#meta-footer", Static).update(f"[dim]{' · '.join(parts)}[/dim]")
+        if event.option.id:
+            if text := self._format_model_meta(str(event.option.id)):
+                self.query_one("#meta-footer", Static).update(text)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id:
@@ -366,8 +375,11 @@ class ModelSelectModal(ModalScreen[tuple[str, str] | None]):
             self.dismiss((p_id, m_id))
 
     def action_connect(self) -> None:
+        app = self.app
         self.dismiss(None)
-        self.app.action_open_connect_provider(reopen_models=True)
+        opener = getattr(app, "action_open_connect_provider", None)
+        if callable(opener):
+            app.call_later(opener, reopen_models=True)
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)
@@ -494,21 +506,7 @@ class CommandPaletteModal(ModalScreen[str | None]):
 
     def on_key(self, event: events.Key) -> None:
         opt_list = self.query_one("#palette-list", OptionList)
-        if event.key == "down":
-            _move_option_highlight(opt_list, 1)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "up":
-            _move_option_highlight(opt_list, -1)
-            event.prevent_default()
-            event.stop()
-        elif event.key == "enter" and self.focused and self.focused.id == "palette-filter":
-            if opt_list.highlighted is not None:
-                opt = opt_list.get_option_at_index(opt_list.highlighted)
-                if not opt.disabled and opt.id:
-                    self.dismiss(str(opt.id))
-                    event.prevent_default()
-                    event.stop()
+        _handle_filter_list_key(self, event, opt_list, "palette-filter", self.dismiss)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "palette-filter":

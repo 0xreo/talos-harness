@@ -17,11 +17,13 @@ class TodoManager:
     def update(self, items: list[dict[str, Any]]) -> str:
         parsed: list[TodoItem] = []
         for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                return f"Error: todo item {idx} must be an object."
             content = str(item.get("content", "")).strip()
             status = item.get("status", "")
             if not content:
                 return f"Error: todo item {idx} has empty content."
-            if status not in VALID_STATUSES:
+            if not isinstance(status, str) or status not in VALID_STATUSES:
                 return (
                     f"Error: invalid status '{status}' for '{content}'. "
                     "Must be 'pending', 'in_progress', or 'done'."

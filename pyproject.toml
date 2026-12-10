@@ -1,23 +1,24 @@
 [project]
 name = "talos-harness"
-version = "0.2.4"
-description = "Add your description here"
+version = "0.3.0"
+description = "Lightweight, fast Python agentic coding harness with Textual TUI, multi-provider discovery, and bare-git checkpoints"
 readme = "README.md"
 authors = [
     { name = "DevDebpriyo", email = "debpriyoghosal@gmail.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.27.0",
+    "mcp>=1.0.0",
     "openai>=3.65.0",
     "prompt-toolkit>=3.0.53",
-    "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
     "textual>=8.2.4",
 ]
 
 [project.scripts]
-talos-harness = "talos_harness:main"
+talos-harness = "talos_harness.cli:main"
 talos = "talos_harness.cli:main"
 
 [build-system]
@@ -26,5 +27,26 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+    "pyright>=1.1",
     "textual-dev>=1.8.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"

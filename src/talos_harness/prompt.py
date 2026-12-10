@@ -21,26 +21,26 @@ class SlashCompleter(Completer):
 
 class InputPrompt:
     def __init__(self, history_path: Path | None = None) -> None:
-        talos_dir = Path.home() / ".talos"
-        talos_dir.mkdir(parents=True, exist_ok=True)
-        path = history_path or (talos_dir / "history")
-
-        kb = KeyBindings()
-
-        @kb.add("enter")
-        def _(event) -> None:
-            event.current_buffer.validate_and_handle()
-
-        @kb.add("escape", "enter")
-        def _(event) -> None:
-            event.current_buffer.insert_text("\n")
-
-        self.session = PromptSession(
-            history=FileHistory(str(path)),
-            completer=SlashCompleter(),
-            key_bindings=kb,
-            complete_while_typing=True,
-        )
+        self._history_path = history_path or (Path.home() / ".talos" / "history")
+        self.session: PromptSession | None = None
 
     def read_line(self) -> str:
+        if self.session is None:
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            kb = KeyBindings()
+
+            @kb.add("enter")
+            def _(event) -> None:
+                event.current_buffer.validate_and_handle()
+
+            @kb.add("escape", "enter")
+            def _(event) -> None:
+                event.current_buffer.insert_text("\n")
+
+            self.session = PromptSession(
+                history=FileHistory(str(self._history_path)),
+                completer=SlashCompleter(),
+                key_bindings=kb,
+                complete_while_typing=True,
+            )
         return self.session.prompt("You> ")

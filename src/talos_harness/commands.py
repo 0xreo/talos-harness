@@ -3,7 +3,7 @@ from typing import Any
 
 from talos_harness.agent import Agent
 from talos_harness.checkpoints import CheckpointManager
-from talos_harness.session import SessionStore, new_session_id, rewind
+from talos_harness.session import SessionStore, new_session_id, rebase_checkpoints, rewind
 
 COMMANDS: dict[str, str] = {
     "/new": "Start a fresh session",
@@ -30,6 +30,7 @@ class CommandResult:
     messages: list[dict[str, Any]] | None = None
     session_id: str = ""
     checkpoints: list[dict[str, Any]] | None = None
+    turn_telemetry: list[dict[str, Any]] | None = None
     should_exit: bool = False
 
 
@@ -98,6 +99,8 @@ def handle_command(
         repo = args[0]
         skill_name = args[1] if len(args) > 1 else None
         output = agent.skill_manager.install_from_git(repo, skill_name)
+        if output.startswith("Successfully installed"):
+            agent.refresh_skills(messages)
         return CommandResult(
             handled=True,
             output=output,
@@ -113,13 +116,16 @@ def handle_command(
                 messages=messages,
                 session_id=session_id,
             )
+        old_len = len(messages)
         new_msgs = agent.compact(messages)
-        store.save(session_id, new_msgs, agent.config.model, checkpoints=turn_checkpoints)
+        new_ckpts = rebase_checkpoints(old_len, new_msgs, turn_checkpoints)
+        store.save(session_id, new_msgs, agent.config.model, checkpoints=new_ckpts)
         return CommandResult(
             handled=True,
-            output=f"Compacted context ({len(messages)} -> {len(new_msgs)} messages).",
+            output=f"Compacted context ({old_len} -> {len(new_msgs)} messages).",
             messages=new_msgs,
             session_id=session_id,
+            checkpoints=new_ckpts,
         )
 
     if cmd in ("/new", "/clear"):
@@ -177,27 +183,31 @@ def handle_command(
             messages=data["messages"],
             session_id=data["id"],
             checkpoints=data.get("checkpoints", []),
+            turn_telemetry=data.get("turn_telemetry", []),
         )
 
     if cmd == "/rewind":
         steps = 1
         chat_only = False
+        step_only = False
         for arg in args:
             if arg == "--chat":
                 chat_only = True
+            elif arg == "--step":
+                step_only = True
             else:
                 try:
                     steps = int(arg)
                 except ValueError:
                     return CommandResult(
                         handled=True,
-                        output="Usage: /rewind [n] [--chat]",
+                        output="Usage: /rewind [n] [--chat] [--step]",
                         messages=messages,
                         session_id=session_id,
                     )
 
         updated, new_ckpts, target_tree_sha = rewind(
-            messages, steps=steps, checkpoints=turn_checkpoints
+            messages, steps=steps, checkpoints=turn_checkpoints, step_only=step_only
         )
         store.save(session_id, updated, agent.config.model, checkpoints=new_ckpts)
         agent.context.reset()
@@ -209,7 +219,9 @@ def handle_command(
                 lines.append(f"  Restored: {p}")
             for p in summary["deleted"]:
                 lines.append(f"  Removed:  {p}")
-            if not summary["restored"] and not summary["deleted"]:
+            for err in summary.get("errors") or []:
+                lines.append(f"  Error:    {err}")
+            if not summary["restored"] and not summary["deleted"] and not summary.get("errors"):
                 lines.append("  No disk changes to revert.")
             output = "\n".join(lines)
         else:
@@ -236,6 +248,84 @@ def handle_command(
         return CommandResult(
             handled=True,
             output=output,
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/connect":
+        from talos_harness.auth import is_provider_connected, save_credential
+        from talos_harness.providers import PROVIDERS, invalidate_model_cache
+
+        if len(args) >= 2:
+            pid, api_key = args[0].lower(), args[1]
+            if pid not in PROVIDERS:
+                avail = ", ".join(PROVIDERS.keys())
+                return CommandResult(
+                    handled=True,
+                    output=f"Unknown provider '{pid}'. Available: {avail}",
+                    messages=messages,
+                    session_id=session_id,
+                )
+            save_credential(pid, api_key)
+            agent.credential_pool.reload(pid)
+            invalidate_model_cache()
+            return CommandResult(
+                handled=True,
+                output=f"Saved API key for {PROVIDERS[pid].name}. Use /models to pick a model.",
+                messages=messages,
+                session_id=session_id,
+            )
+
+        lines = ["Providers (usage: /connect <provider_id> <api_key>):"]
+        for pid, spec in PROVIDERS.items():
+            status = "connected" if is_provider_connected(pid) else "not connected"
+            lines.append(f"  {pid:<12} {spec.name:<20} [{status}]")
+        return CommandResult(
+            handled=True,
+            output="\n".join(lines),
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/models":
+        from talos_harness.providers import discover_all_connected_models
+
+        if len(args) >= 2:
+            pid, mid = args[0].lower(), args[1]
+            try:
+                agent.switch_model(pid, mid)
+                return CommandResult(
+                    handled=True,
+                    output=f"Switched to {pid} / {mid}",
+                    messages=messages,
+                    session_id=session_id,
+                )
+            except ValueError as e:
+                return CommandResult(
+                    handled=True,
+                    output=str(e),
+                    messages=messages,
+                    session_id=session_id,
+                )
+
+        groups = discover_all_connected_models()
+        if not groups:
+            return CommandResult(
+                handled=True,
+                output="No connected models found. Use /connect <provider> <api_key> first.",
+                messages=messages,
+                session_id=session_id,
+            )
+        lines = ["Connected models (usage: /models <provider_id> <model_id>):"]
+        for label, specs in groups:
+            lines.append(f"  [{label}]")
+            for m in specs[:12]:
+                lines.append(f"    {m.provider_id:<11} {m.id}")
+            if len(specs) > 12:
+                lines.append(f"    ... (+{len(specs) - 12} more)")
+        return CommandResult(
+            handled=True,
+            output="\n".join(lines),
             messages=messages,
             session_id=session_id,
         )

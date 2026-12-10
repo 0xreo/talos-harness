@@ -1,5 +1,7 @@
 import argparse
 import shutil
+import signal
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -14,15 +16,15 @@ from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
 from talos_harness.prompt import InputPrompt
 from talos_harness.session import SessionStore, new_session_id
+from talos_harness.tui.session_view import repair_orphaned_tool_calls
 
-SYSTEM_PROMPT = "You are a helpful coding assistant."
 console = Console()
 
 
-def print_banner(config: AgentConfig, sandbox_backend: str = "windows-env-only") -> None:
+def print_banner(config: AgentConfig, sandbox_backend: str = "windows-job-env-only") -> None:
     if sandbox_backend == "bwrap":
         sandbox_line = f"Sandbox: [green]{sandbox_backend}[/green]"
-    elif sandbox_backend == "windows-env-only":
+    elif sandbox_backend == "windows-job-env-only":
         sandbox_line = f"Sandbox: [yellow]{sandbox_backend} (secrets scrubbed)[/yellow]"
     else:
         sandbox_line = f"Sandbox: [dim]{sandbox_backend}[/dim]"
@@ -78,8 +80,9 @@ def create_event_handler(console: Console):
     def on_event(event_type: str, data: dict[str, Any]) -> None:
         nonlocal status
         if event_type == "thinking":
-            status = console.status("[dim]Thinking...[/dim]", spinner="dots")
-            status.start()
+            new_status = console.status("[dim]Thinking...[/dim]", spinner="dots")
+            new_status.start()
+            status = new_status
             return
 
         stop_spinner()
@@ -186,6 +189,11 @@ def main() -> None:
     config = AgentConfig.from_env(workspace_dir=workspace_dir)
     if args.model:
         config.model = args.model
+        from talos_harness.providers import lookup_context_window
+
+        ctx_win = lookup_context_window(config.provider, config.model)
+        if ctx_win:
+            config.context_window = ctx_win
 
     if not args.plain:
         from talos_harness.tui import TalosApp
@@ -218,48 +226,78 @@ def main() -> None:
 
     prompt = InputPrompt()
 
-    while True:
-        try:
-            user_input = prompt.read_line()
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]Bye.[/dim]")
-            break
-
-        if not user_input.strip():
-            continue
-
-        result = handle_command(
-            user_input,
-            session_id,
-            messages,
-            agent,
-            store,
-            checkpoints=checkpoints,
-            turn_checkpoints=turn_checkpoints,
-        )
-        if result.handled:
-            if result.output:
-                console.print(f"[dim]{result.output}[/dim]")
-            session_id = result.session_id
-            if result.messages is not None:
-                messages = result.messages
-            if result.checkpoints is not None:
-                turn_checkpoints = result.checkpoints
-            if result.should_exit:
+    try:
+        while True:
+            try:
+                user_input = prompt.read_line()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Bye.[/dim]")
                 break
-            continue
 
-        if shutil.which("git") and checkpoints.is_safe_workspace():
-            sha = checkpoints.snapshot()
-            if sha:
-                turn_checkpoints.append({"tree_sha": sha})
+            if not user_input.strip():
+                continue
 
-        messages.append({"role": "user", "content": user_input})
-        try:
-            agent.run_turn(messages)
-            store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
-        except Exception as e:
-            on_event("error", {"error": str(e)})
+            result = handle_command(
+                user_input,
+                session_id,
+                messages,
+                agent,
+                store,
+                checkpoints=checkpoints,
+                turn_checkpoints=turn_checkpoints,
+            )
+            if result.handled:
+                if result.output:
+                    console.print(f"[dim]{result.output}[/dim]")
+                session_id = result.session_id
+                if result.messages is not None:
+                    messages = result.messages
+                if result.checkpoints is not None:
+                    turn_checkpoints = result.checkpoints
+                if result.should_exit:
+                    break
+                continue
+
+            step_trees: list[str] = []
+            ckpts = checkpoints if shutil.which("git") and checkpoints.is_safe_workspace() else None
+            messages.append({"role": "user", "content": user_input})
+            cancel_event = threading.Event()
+            prev_sigint = signal.getsignal(signal.SIGINT)
+
+            def _on_sigint(signum: int, frame: Any, _ev: threading.Event = cancel_event) -> None:
+                _ev.set()
+
+            signal.signal(signal.SIGINT, _on_sigint)
+            try:
+                agent.run_turn(
+                    messages,
+                    cancel_event=cancel_event,
+                    checkpoints=ckpts,
+                    step_trees=step_trees,
+                    turn_checkpoints=turn_checkpoints,
+                )
+                if step_trees:
+                    turn_user_idx = max(
+                        (i for i, m in enumerate(messages) if m.get("role") == "user"),
+                        default=1,
+                    )
+                    turn_checkpoints.append(
+                        {"user_idx": turn_user_idx, "tree_sha": step_trees[0], "steps": step_trees}
+                    )
+                repair_orphaned_tool_calls(messages)
+                store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
+            except KeyboardInterrupt:
+                cancel_event.set()
+                repair_orphaned_tool_calls(messages)
+                store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
+                console.print("\n[dim]Interrupted.[/dim]")
+            except Exception as e:
+                repair_orphaned_tool_calls(messages)
+                on_event("error", {"error": str(e)})
+            finally:
+                signal.signal(signal.SIGINT, prev_sigint)
+    finally:
+        agent.close()
 
 
 if __name__ == "__main__":

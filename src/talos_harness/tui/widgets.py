@@ -1,18 +1,24 @@
+import os
 import random
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from rich.table import Table
+from rich.text import Text
 from textual import events
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
-from textual.widgets import Collapsible, Markdown, OptionList, Static, TextArea
+from textual.widgets import Collapsible, Markdown, OptionList, Rule, Static, TextArea
 from textual.widgets.option_list import Option
 
 from talos_harness.commands import COMMANDS
-from talos_harness.llm import UsageStats
+from talos_harness.logs import get_logger
+from talos_harness.tools import IGNORE_DIRS
+
+_log = get_logger("tui.widgets")
 
 HERO_ART = (
     "[#a1a1aa]"
@@ -45,7 +51,7 @@ QUICK_ACTIONS: list[tuple[str, str]] = [
 ]
 
 
-def get_git_status_summary(workspace_dir: Path) -> tuple[str, str]:
+def get_git_branch(workspace_dir: Path) -> str | None:
     try:
         branch_res = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -55,25 +61,17 @@ def get_git_status_summary(workspace_dir: Path) -> tuple[str, str]:
             timeout=2,
         )
         if branch_res.returncode != 0:
-            return "none", ""
-        branch = branch_res.stdout.strip() or "HEAD"
-        dirty_res = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=workspace_dir,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        state = "dirty" if dirty_res.stdout.strip() else "clean"
-        return branch, state
-    except Exception:
-        return "none", ""
+            return None
+        return branch_res.stdout.strip() or "HEAD"
+    except Exception as e:
+        _log.debug("get_git_branch failed: %s", e)
+        return None
 
 
 class HeroLogo(Static):
     def __init__(self, workspace_dir: Path, **kwargs: Any) -> None:
-        branch, _ = get_git_status_summary(workspace_dir)
-        git_txt = f" (git: {branch})" if branch != "none" else ""
+        branch = get_git_branch(workspace_dir)
+        git_txt = f" (git: {branch})" if branch else ""
         content = f"{HERO_ART}\n\n[dim]Connected to {workspace_dir}{git_txt}[/dim]"
         super().__init__(content, **kwargs)
 
@@ -154,6 +152,105 @@ class SlashPopup(OptionList):
         self.styles.display = "none"
 
 
+class FileIndexCache:
+    def __init__(self, workspace_dir: Path) -> None:
+        self.workspace_dir = workspace_dir
+        self._files: list[str] = []
+
+    def refresh(self) -> None:
+        ws = self.workspace_dir
+        try:
+            res = subprocess.run(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                self._files = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][:5000]
+                return
+        except Exception as e:
+            _log.debug("git ls-files fallback to os.walk: %s", e)
+
+        collected: list[str] = []
+        for dp, dns, fns in os.walk(ws):
+            dns[:] = [d for d in dns if d not in IGNORE_DIRS]
+            for fn in fns:
+                rel = os.path.relpath(os.path.join(dp, fn), ws).replace("\\", "/")
+                collected.append(rel)
+                if len(collected) >= 5000:
+                    self._files = collected
+                    return
+        self._files = collected
+
+    def search(self, query: str, limit: int = 10) -> list[str]:
+        if not self._files:
+            self.refresh()
+        q = query.lower()
+        if not q:
+            return self._files[:limit]
+
+        scored: list[tuple[int, str]] = []
+        for p in self._files:
+            low = p.lower()
+            base = low.rsplit("/", 1)[-1]
+            if base.startswith(q):
+                scored.append((0, p))
+            elif low.startswith(q):
+                scored.append((1, p))
+            elif q in base:
+                scored.append((2, p))
+            elif q in low:
+                scored.append((3, p))
+        scored.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+        return [p for _, p in scored[:limit]]
+
+
+class AtFilePopup(OptionList):
+    def __init__(self, workspace_dir: Path, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.index = FileIndexCache(workspace_dir)
+        self._paths: list[str] = []
+        self._query_len = 0
+
+    def filter_files(self, text_before_cursor: str) -> None:
+        m = re.search(r"(?:^|\s)@([^\s]*)$", text_before_cursor)
+        if not m:
+            self.dismiss()
+            return
+        query = m.group(1)
+        matches = self.index.search(query, limit=10)
+        if not matches:
+            self.dismiss()
+            return
+
+        self._query_len = len(query) + 1
+        self.clear_options()
+        self._paths = matches
+        for p in matches:
+            self.add_option(Option(f"@{p}", id=p))
+        self.highlighted = 0
+        self.styles.display = "block"
+
+    def move_highlight(self, delta: int) -> None:
+        if not self._paths:
+            return
+        current = self.highlighted if self.highlighted is not None else 0
+        self.highlighted = (current + delta) % len(self._paths)
+
+    def selected_path(self) -> tuple[str, int] | None:
+        if self.styles.display == "none" or not self._paths:
+            return None
+        idx = self.highlighted if self.highlighted is not None else 0
+        if 0 <= idx < len(self._paths):
+            return self._paths[idx], self._query_len
+        return None
+
+    def dismiss(self) -> None:
+        self.styles.display = "none"
+
+
 class PromptInput(TextArea):
     class Submitted(Message):
         def __init__(self, text: str) -> None:
@@ -169,15 +266,65 @@ class PromptInput(TextArea):
             **kwargs,
         )
 
+    def text_before_cursor(self) -> str:
+        row, col = self.cursor_location
+        lines = self.text.split("\n")
+        if not lines:
+            return ""
+        prefix = "\n".join(lines[:row])
+        cur_line = lines[row][:col] if row < len(lines) else ""
+        return f"{prefix}\n{cur_line}" if row > 0 else cur_line
+
     def _popup(self) -> SlashPopup | None:
         try:
             return self.app.query_one("#slash-popup", SlashPopup)
         except Exception:
             return None
 
+    def _at_popup(self) -> AtFilePopup | None:
+        try:
+            return self.app.query_one("#at-file-popup", AtFilePopup)
+        except Exception:
+            return None
+
     def on_key(self, event: events.Key) -> None:
         popup = self._popup()
         popup_visible = popup is not None and popup.styles.display != "none"
+        at_popup = self._at_popup()
+        at_visible = at_popup is not None and at_popup.styles.display != "none"
+
+        if at_visible and at_popup is not None:
+            if event.key == "up":
+                at_popup.move_highlight(-1)
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key == "down":
+                at_popup.move_highlight(1)
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key == "escape":
+                at_popup.dismiss()
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key in ("tab", "enter"):
+                picked = at_popup.selected_path()
+                if picked:
+                    rel_path, q_len = picked
+                    at_popup.dismiss()
+                    row, col = self.cursor_location
+                    lines = self.text.split("\n")
+                    cur_line = lines[row] if row < len(lines) else ""
+                    start_pos = max(0, col - q_len)
+                    rep = f"@{rel_path} "
+                    lines[row] = cur_line[:start_pos] + rep + cur_line[col:]
+                    self.text = "\n".join(lines)
+                    self.move_cursor((row, start_pos + len(rep)))
+                    event.prevent_default()
+                    event.stop()
+                    return
 
         if popup_visible and popup is not None:
             if event.key == "up":
@@ -236,7 +383,7 @@ class PromptCard(Vertical):
         with Horizontal(id="prompt-input-row"):
             yield Static("> ", id="prompt-caret")
             yield PromptInput(id="prompt-input")
-        yield Static("─" * 120, id="prompt-divider")
+        yield Rule(line_style="solid", id="prompt-divider")
         yield Static(
             f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{self.model}[/bold #e4e4e7] [dim]talos[/dim]",
             id="prompt-footer",
@@ -263,11 +410,28 @@ class AssistantMessage(Vertical):
 
 class ToolCard(Collapsible):
     def __init__(self, title: str, output: str = "", **kwargs: Any) -> None:
-        self._body = Static(output)
+        self._body = Static(self._render_output(output))
         super().__init__(self._body, title=title, collapsed=True, classes="tool-card", **kwargs)
 
+    @staticmethod
+    def _render_output(output: str) -> Text:
+        txt = Text()
+        lines = output.splitlines()
+        for i, ln in enumerate(lines):
+            if i > 0:
+                txt.append("\n")
+            if ln.startswith("+") and not ln.startswith("+++"):
+                txt.append(ln, style="green")
+            elif ln.startswith("-") and not ln.startswith("---"):
+                txt.append(ln, style="red")
+            elif ln.startswith("@@"):
+                txt.append(ln, style="cyan dim")
+            else:
+                txt.append(ln)
+        return txt
+
     def set_output(self, output: str) -> None:
-        self._body.update(output)
+        self._body.update(self._render_output(output))
         self.add_class("done")
 
 

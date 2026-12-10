@@ -8,6 +8,10 @@ EXCLUDE_PATTERNS = """.git/
 venv/
 node_modules/
 __pycache__/
+dist/
+build/
+target/
+*.pyc
 .env
 .env.*
 """
@@ -18,7 +22,7 @@ class CheckpointManager:
         self.workspace_dir = workspace_dir.resolve()
         self.store_dir = (store_dir or (self.workspace_dir / ".talos" / "checkpoints.git")).resolve()
 
-    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _git(self, *args: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
         cmd = [
             "git",
             "-c", "core.autocrlf=false",
@@ -29,13 +33,17 @@ class CheckpointManager:
             f"--work-tree={self.workspace_dir}",
             *args,
         ]
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, returncode=124, stdout="", stderr="git command timed out")
 
     def ensure_init(self) -> None:
         if not self.store_dir.exists():
@@ -62,13 +70,25 @@ class CheckpointManager:
         if not self.is_safe_workspace():
             return ""
         self.ensure_init()
-        self._git("add", "-A")
-        return self._git("write-tree").stdout.strip()
+        add_res = self._git("add", "-A")
+        if add_res.returncode != 0:
+            return ""
+        wt_res = self._git("write-tree")
+        if wt_res.returncode != 0:
+            return ""
+        return wt_res.stdout.strip()
 
     def restore(self, target_tree: str) -> dict[str, Any]:
         current_tree = self.snapshot()
+        if not current_tree:
+            return {
+                "restored": [],
+                "deleted": [],
+                "backup_sha": "",
+                "errors": ["Failed to snapshot current workspace before restore."],
+            }
         if current_tree == target_tree:
-            return {"restored": [], "deleted": [], "backup_sha": current_tree}
+            return {"restored": [], "deleted": [], "backup_sha": current_tree, "errors": []}
 
         diff = self._git(
             "diff", "--no-renames", "--name-status", "-z", target_tree, current_tree
@@ -100,11 +120,18 @@ class CheckpointManager:
             else:
                 to_restore.append(rel_path)
 
+        errors: list[str] = []
         if to_restore:
-            self._git("checkout", target_tree, "--", *to_restore)
-        self._git("read-tree", target_tree)
+            for start in range(0, len(to_restore), 50):
+                chunk = to_restore[start : start + 50]
+                res = self._git("checkout", target_tree, "--", *chunk)
+                if res.returncode != 0 and res.stderr.strip():
+                    errors.append(res.stderr.strip())
+        rt_res = self._git("read-tree", target_tree)
+        if rt_res.returncode != 0 and rt_res.stderr.strip():
+            errors.append(rt_res.stderr.strip())
 
-        return {"restored": to_restore, "deleted": deleted, "backup_sha": current_tree}
+        return {"restored": to_restore, "deleted": deleted, "backup_sha": current_tree, "errors": errors}
 
     def diff_stat(self, target_tree: str) -> str:
         current_tree = self.snapshot()

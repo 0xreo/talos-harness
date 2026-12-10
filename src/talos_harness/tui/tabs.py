@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.message import Message
@@ -21,9 +23,16 @@ class TabItem(Static):
         super().__init__(classes="tab-item")
         self.session_id = session_id
         self.tab_title = title
+        self.busy = False
 
     def render(self) -> str:
-        return f" {self.tab_title} [dim]✕[/dim] "
+        dot = "[#5b8af5]●[/#5b8af5] " if self.busy else ""
+        return f" {dot}{self.tab_title} [dim]✕[/dim] "
+
+    def set_busy(self, busy: bool) -> None:
+        if self.busy != busy:
+            self.busy = busy
+            self.refresh()
 
     def on_click(self, event) -> None:
         if event.x >= self.size.width - 3:
@@ -44,7 +53,11 @@ class SessionTabBar(Horizontal):
     def compose(self) -> ComposeResult:
         with Horizontal(id="tabs-scroll-area"):
             yield Static("+", id="tab-add-btn", classes="tab-btn")
-        yield Static("v0.2.4", id="tab-version")
+        try:
+            ver = f"v{version('talos-harness')}"
+        except PackageNotFoundError:
+            ver = "dev"
+        yield Static(ver, id="tab-version")
 
     def on_click(self, event) -> None:
         if getattr(event.widget, "id", None) == "tab-add-btn":
@@ -63,6 +76,12 @@ class SessionTabBar(Horizontal):
                 tab.add_class("-active")
             else:
                 tab.remove_class("-active")
+
+    def set_tab_busy(self, session_id: str, busy: bool) -> None:
+        for tab in self.query(TabItem):
+            if tab.session_id == session_id:
+                tab.set_busy(busy)
+                break
 
     def remove_tab(self, session_id: str) -> None:
         for tab in self.query(TabItem):

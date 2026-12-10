@@ -1,31 +1,33 @@
 import shutil
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from dataclasses import replace as dc_replace
 from typing import Any
 
 from textual import work
-from textual.app import App, ComposeResult, SystemCommand
+from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import Screen
-from textual.widgets import ContentSwitcher, Markdown, OptionList, Static, TextArea
+from textual.widgets import ContentSwitcher, Markdown, Static
 
 from talos_harness.agent import Agent
 from talos_harness.checkpoints import CheckpointManager
 from talos_harness.commands import handle_command
 from talos_harness.config import AgentConfig
-from talos_harness.providers import discover_all_connected_models, invalidate_model_cache
+from talos_harness.logs import get_logger
+from talos_harness.providers import discover_all_connected_models
 from talos_harness.session import SessionStore, new_session_id
-from talos_harness.tui.modals import (
-    ApprovalModal,
-    CommandPaletteModal,
-    ConnectKeyModal,
-    ModelSelectModal,
-    ProviderSelectModal,
+from talos_harness.skills import SkillManager
+from talos_harness.tui.actions import TalosActionsMixin
+from talos_harness.tui.session_view import (
+    format_tool_title,
+    render_session_messages,
+    repair_orphaned_tool_calls,
 )
 from talos_harness.tui.tabs import SessionTabBar, TabItem
 from talos_harness.tui.widgets import (
     AssistantMessage,
+    AtFilePopup,
     HeroLogo,
     PromptCard,
     PromptInput,
@@ -34,47 +36,27 @@ from talos_harness.tui.widgets import (
     TelemetryCard,
     ThinkingLoader,
     ToolCard,
-    UserMessage,
 )
 
-
-def _format_tool_title(name: str, args: dict[str, Any]) -> str:
-    if name == "glob":
-        return f'glob({args.get("pattern", "")!r})'
-    if name == "grep":
-        pat = repr(args.get("pattern", ""))
-        inc = args.get("include")
-        return f"grep({pat}, include={inc!r})" if inc else f"grep({pat})"
-    if name == "read_file":
-        path = repr(args.get("path", ""))
-        offset = args.get("offset")
-        limit = args.get("limit")
-        if offset or limit:
-            start = offset or 1
-            end = start + (limit or 200) - 1
-            return f"read_file({path}, lines {start}..{end})"
-        return f"read_file({path})"
-
-    parts = []
-    for k, v in args.items():
-        val = repr(v)
-        if len(val) > 50:
-            val = val[:50] + "..."
-        parts.append(f"{k}={val}")
-    return f"{name}({', '.join(parts)})"
+_log = get_logger("tui.app")
 
 
 @dataclass
 class ActiveSession:
     id: str
     title: str
+    agent: Agent
     messages: list[dict[str, Any]]
     turn_checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    turn_telemetry: list[dict[str, Any]] = field(default_factory=list)
     in_chat: bool = False
     tool_cards: dict[str, ToolCard] = field(default_factory=dict)
+    md_stream: Any = None
+    is_busy: bool = False
+    cancel_event: threading.Event | None = None
 
 
-class TalosApp(App):
+class TalosApp(TalosActionsMixin, App):
     TITLE = "Talos"
     CSS_PATH = "styles.tcss"
     ENABLE_COMMAND_PALETTE = False
@@ -104,14 +86,9 @@ class TalosApp(App):
         self.resume_id = resume_id
         self.store = SessionStore(config.workspace_dir / ".talos" / "sessions")
         self.checkpoints = CheckpointManager(config.workspace_dir)
-        self.agent = Agent(
-            config,
-            on_event=self._on_agent_event,
-            approval_handler=self._approval_bridge,
-        )
         self.sessions: dict[str, ActiveSession] = {}
         self.active_session_id: str | None = None
-        self._md_stream = None
+        self._closing = False
 
     @property
     def session_id(self) -> str:
@@ -144,9 +121,14 @@ class TalosApp(App):
 
             with Vertical(id="prompt-wrap"):
                 yield SlashPopup(id="slash-popup")
+                yield AtFilePopup(self.config.workspace_dir, id="at-file-popup")
                 yield PromptCard(self.config.model, id="prompt-card")
 
-        skill_count = len(self.agent.skills)
+        skill_count = (
+            len(self._active_session().agent.skills)
+            if self.active_session_id and self.active_session_id in self.sessions
+            else len(SkillManager(self.config.workspace_dir).skills)
+        )
         skill_label = "skill" if skill_count == 1 else "skills"
         with Horizontal(id="footer-bar"):
             yield Static(f"[green]●[/green] {skill_count} {skill_label}", id="footer-left")
@@ -158,6 +140,7 @@ class TalosApp(App):
 
     def on_mount(self) -> None:
         self._warm_model_cache()
+        self._warm_file_index()
         if self.resume_id:
             try:
                 data = self.store.load(self.resume_id)
@@ -173,8 +156,12 @@ class TalosApp(App):
                     title=title,
                     messages=msgs,
                     turn_checkpoints=data.get("checkpoints", []),
+                    turn_telemetry=data.get("turn_telemetry", []),
                 )
-                self._render_loaded_session()
+                self._render_loaded_session(
+                    session_id=data["id"],
+                    model=data.get("model") or self.config.model,
+                )
             except FileNotFoundError:
                 self.create_session_tab()
                 self._enter_chat_mode()
@@ -183,6 +170,8 @@ class TalosApp(App):
             self.create_session_tab()
 
         self.query_one("#prompt-input", PromptInput).focus()
+        if not self.config.api_key:
+            self.call_later(lambda: self.action_open_connect_provider(reopen_models=True))
 
     def create_session_tab(
         self,
@@ -190,16 +179,25 @@ class TalosApp(App):
         title: str = "New Session",
         messages: list[dict[str, Any]] | None = None,
         turn_checkpoints: list[dict[str, Any]] | None = None,
+        turn_telemetry: list[dict[str, Any]] | None = None,
     ) -> str:
         s_id = session_id or new_session_id()
+        tab_cfg = dc_replace(self.config, default_headers=dict(self.config.default_headers))
+        sess_agent = Agent(
+            tab_cfg,
+            approval_handler=self._approval_bridge,
+        )
         sess = ActiveSession(
             id=s_id,
             title=title,
+            agent=sess_agent,
             messages=messages if messages is not None else [
-                {"role": "system", "content": self.agent.system_prompt}
+                {"role": "system", "content": sess_agent.system_prompt}
             ],
             turn_checkpoints=turn_checkpoints if turn_checkpoints is not None else [],
+            turn_telemetry=turn_telemetry if turn_telemetry is not None else [],
         )
+        sess_agent.on_event = lambda et, d, _s=sess: self._on_agent_event(et, d, _s.id)
         self.sessions[s_id] = sess
 
         switcher = self.query_one("#session-switcher", ContentSwitcher)
@@ -209,6 +207,38 @@ class TalosApp(App):
         self.query_one(SessionTabBar).add_tab(s_id, title)
         self.switch_to_session(s_id)
         return s_id
+
+    def _rekey_session(self, sess: ActiveSession, new_id: str, new_title: str | None = None) -> None:
+        old_id = sess.id
+        if new_id != old_id:
+            if new_id in self.sessions:
+                self.switch_to_session(new_id)
+                return
+            self.sessions.pop(old_id, None)
+            sess.id = new_id
+            self.sessions[new_id] = sess
+            if self.active_session_id == old_id:
+                self.active_session_id = new_id
+            for tab in self.query(TabItem):
+                if tab.session_id == old_id:
+                    tab.session_id = new_id
+                    if new_title is not None:
+                        tab.update_title(new_title)
+                    break
+            switcher = self.query_one("#session-switcher", ContentSwitcher)
+            new_scroll = VerticalScroll(id=f"scroll-{new_id}", classes="chat-scroll-pane")
+            switcher.mount(new_scroll)
+            switcher.current = f"scroll-{new_id}"
+            try:
+                self.query_one(f"#scroll-{old_id}", VerticalScroll).remove()
+            except Exception as e:
+                _log.debug("Removing old scroll pane %s skipped: %s", old_id, e)
+            self.query_one(SessionTabBar).set_active(new_id)
+        elif new_title is not None:
+            for tab in self.query(TabItem):
+                if tab.session_id == new_id:
+                    tab.update_title(new_title)
+                    break
 
     def switch_to_session(self, session_id: str) -> None:
         if session_id not in self.sessions:
@@ -247,8 +277,19 @@ class TalosApp(App):
             return
 
         curr = self.sessions.pop(session_id, None)
-        if curr and len(curr.messages) > 1:
-            self.store.save(curr.id, curr.messages, self.config.model, checkpoints=curr.turn_checkpoints)
+        if curr:
+            if curr.cancel_event is not None:
+                curr.cancel_event.set()
+            curr.agent.close()
+            if len(curr.messages) > 1:
+                repair_orphaned_tool_calls(curr.messages)
+                self.store.save(
+                    curr.id,
+                    curr.messages,
+                    curr.agent.config.model,
+                    checkpoints=curr.turn_checkpoints,
+                    turn_telemetry=curr.turn_telemetry,
+                )
 
         self.query_one(SessionTabBar).remove_tab(session_id)
         self.query_one(f"#scroll-{session_id}", VerticalScroll).remove()
@@ -260,17 +301,6 @@ class TalosApp(App):
         session_ids = list(self.sessions.keys())
         if 0 <= index < len(session_ids):
             self.switch_to_session(session_ids[index])
-
-    def get_system_commands(self, screen: Screen):
-        yield from super().get_system_commands(screen)
-        yield SystemCommand("New session (/new)", "Start a fresh session", lambda: self.action_run_slash("/new"))
-        yield SystemCommand("List sessions (/sessions)", "Show saved sessions", lambda: self.action_run_slash("/sessions"))
-        yield SystemCommand("Compact context (/compact)", "Summarize older history", lambda: self.action_run_slash("/compact"))
-        yield SystemCommand("Rewind turn (/rewind)", "Undo the last user turn", lambda: self.action_run_slash("/rewind"))
-        yield SystemCommand("Show diff (/diff)", "Show file changes since session start", lambda: self.action_run_slash("/diff"))
-        yield SystemCommand("Show TODOs (/todos)", "Display current TODO list", lambda: self.action_run_slash("/todos"))
-        yield SystemCommand("Select model (/models)", "Switch active model", self.action_select_model)
-        yield SystemCommand("Connect provider (/connect)", "Add a provider API key", self.action_open_connect_provider)
 
     def _enter_chat_mode(self, session_id: str | None = None) -> None:
         sid = session_id or self.active_session_id
@@ -294,185 +324,74 @@ class TalosApp(App):
     def _append_note(self, text: str, session_id: str | None = None) -> None:
         self._append_to_chat(Static(text, classes="system-note"), session_id=session_id)
 
-    def _render_loaded_session(self) -> None:
-        scroll = self._active_scroll()
-        scroll.remove_children()
-        self._enter_chat_mode()
-        for msg in self.messages[1:]:
-            role = msg.get("role")
-            content = msg.get("content") or ""
-            if role == "user" and content:
-                self._append_to_chat(UserMessage(content))
-            elif role == "assistant" and content:
-                self._append_to_chat(AssistantMessage(content, self.config.model))
-
-    def on_quick_actions_box_triggered(self, event: QuickActionsBox.Triggered) -> None:
-        if not event.prompt:
-            self.query_one("#prompt-input", PromptInput).focus()
+    def _render_loaded_session(
+        self,
+        session_id: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        sid = session_id or self.active_session_id
+        sess = self.sessions.get(sid) if sid else None
+        if sess is None:
             return
-        self._handle_user_submission(event.prompt)
-
-    def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        if event.text_area.id != "prompt-input":
-            return
-        popup = self.query_one("#slash-popup", SlashPopup)
-        popup.filter_commands(event.text_area.text)
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_list.id != "slash-popup":
-            return
-        cmd = str(event.option.id or "")
-        popup = self.query_one("#slash-popup", SlashPopup)
-        popup.dismiss()
-        inp = self.query_one("#prompt-input", PromptInput)
-        inp.text = ""
-        if cmd:
-            self._handle_user_submission(cmd)
-
-    def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
-        self._handle_user_submission(event.text)
-
-    def action_run_slash(self, cmd: str) -> None:
-        self._handle_user_submission(cmd)
-
-    def action_open_commands(self) -> None:
-        def _on_cmd(cmd: str | None) -> None:
-            if cmd:
-                self._handle_user_submission(cmd)
-
-        self.push_screen(CommandPaletteModal(), _on_cmd)
-
-    def action_interrupt_turn(self) -> None:
-        if not self.active_session_id:
-            return
-        scroll = self._active_scroll()
-        loaders = list(scroll.query("#thinking-indicator"))
-        if loaders:
-            for ind in loaders:
-                ind.remove()
-            self.workers.cancel_group(self, "agent_turn")
-            self._append_note("[dim]Interrupted.[/dim]")
-
-    def action_select_model(self) -> None:
-        def _on_selected(choice: tuple[str, str] | None) -> None:
-            if not choice:
-                return
-            p_id, m_id = choice
-            try:
-                self.agent.switch_model(p_id, m_id)
-            except ValueError as e:
-                self.notify(str(e), severity="error")
-                return
-            self.query_one("#prompt-footer", Static).update(
-                f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
-            )
-            self.notify(f"Switched model to {m_id}")
-
-        self.push_screen(ModelSelectModal(), _on_selected)
-
-    def action_open_connect_provider(self, reopen_models: bool = False) -> None:
-        def _on_provider(provider_id: str | None) -> None:
-            if not provider_id:
-                if reopen_models:
-                    self.action_select_model()
-                return
-
-            def _on_key(saved: bool | None) -> None:
-                if saved:
-                    invalidate_model_cache()
-                    self.notify(f"Connected {provider_id}")
-                if reopen_models or saved:
-                    self.action_select_model()
-
-            self.push_screen(ConnectKeyModal(provider_id), _on_key)
-
-        self.push_screen(ProviderSelectModal(), _on_provider)
-
-    def _handle_user_submission(self, text: str) -> None:
-        if text.strip() == "/models":
-            self.action_select_model()
-            return
-        if text.strip() == "/connect":
-            self.action_open_connect_provider()
-            return
-        if text.strip() == "/compact":
-            self._enter_chat_mode()
-            self._run_compact()
-            return
-
-        sess = self._active_session()
-        if text.startswith("/"):
-            result = handle_command(
-                text,
-                sess.id,
-                sess.messages,
-                self.agent,
-                self.store,
-                checkpoints=self.checkpoints,
-                turn_checkpoints=sess.turn_checkpoints,
-            )
-            if result.handled:
-                if result.messages is not None:
-                    sess.messages = result.messages
-                if result.checkpoints is not None:
-                    sess.turn_checkpoints = result.checkpoints
-                if result.should_exit:
-                    self.exit()
-                    return
-
-                cmd_name = text.strip().split()[0]
-                if cmd_name in ("/new", "/clear"):
-                    sess.tool_cards.clear()
-                    sess.title = "New Session"
-                    for tab in self.query(TabItem):
-                        if tab.session_id == sess.id:
-                            tab.update_title("New Session")
-                            break
-                    self._active_scroll().remove_children()
-                    self._exit_chat_mode()
-                    return
-                if cmd_name in ("/resume", "/rewind"):
-                    self._render_loaded_session()
-                else:
-                    self._enter_chat_mode()
-
-                if cmd_name == "/install-skill":
-                    count = len(self.agent.skill_manager.skills)
-                    label = "skill" if count == 1 else "skills"
-                    self.query_one("#footer-left", Static).update(f"[green]●[/green] {count} {label}")
-
-                if result.output:
-                    self._append_note(result.output)
-                return
-
-        self._enter_chat_mode()
-        self._append_to_chat(UserMessage(text))
-        sess.messages.append({"role": "user", "content": text})
-        self._run_agent_turn(sess)
+        self._enter_chat_mode(sid)
+        render_session_messages(
+            self._active_scroll(sid),
+            sess.messages,
+            model or sess.agent.config.model,
+            turn_telemetry=sess.turn_telemetry,
+        )
 
     @work(thread=True)
     def _warm_model_cache(self) -> None:
         discover_all_connected_models()
 
-    @work(thread=True, exclusive=True, group="agent_turn")
-    def _run_agent_turn(self, sess: ActiveSession) -> None:
+    @work(thread=True)
+    def _warm_file_index(self) -> None:
         try:
-            if shutil.which("git") and self.checkpoints.is_safe_workspace():
-                sha = self.checkpoints.snapshot()
-                if sha:
-                    sess.turn_checkpoints.append({"tree_sha": sha})
-            self.agent.run_turn(sess.messages)
+            self.query_one("#at-file-popup", AtFilePopup).index.refresh()
+        except Exception as e:
+            _log.debug("Warming file index skipped: %s", e)
+
+    @work(thread=True)
+    def _run_agent_turn(self, sess: ActiveSession) -> None:
+        sess.is_busy = True
+        sess.cancel_event = threading.Event()
+        self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, True)
+        try:
+            step_trees: list[str] = []
+            ckpts = self.checkpoints if shutil.which("git") and self.checkpoints.is_safe_workspace() else None
+            sess.agent.run_turn(
+                sess.messages,
+                cancel_event=sess.cancel_event,
+                checkpoints=ckpts,
+                step_trees=step_trees,
+                turn_checkpoints=sess.turn_checkpoints,
+            )
+            if step_trees:
+                turn_user_idx = max(
+                    (i for i, m in enumerate(sess.messages) if m.get("role") == "user"),
+                    default=1,
+                )
+                sess.turn_checkpoints.append(
+                    {"user_idx": turn_user_idx, "tree_sha": step_trees[0], "steps": step_trees}
+                )
+            repair_orphaned_tool_calls(sess.messages)
             self.store.save(
                 sess.id,
                 sess.messages,
-                self.config.model,
+                sess.agent.config.model,
                 checkpoints=sess.turn_checkpoints,
+                turn_telemetry=sess.turn_telemetry,
             )
             self.call_from_thread(self._maybe_autotitle, sess)
         except Exception as e:
-            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
+            repair_orphaned_tool_calls(sess.messages)
+            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)}, sess.id)
         finally:
-            self.call_from_thread(self._stop_md_stream)
+            sess.is_busy = False
+            sess.cancel_event = None
+            self.call_from_thread(self._stop_md_stream, sess.id)
+            self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, False)
 
     def _maybe_autotitle(self, sess: ActiveSession) -> None:
         if sess.title == "New Session" and len(sess.messages) >= 3:
@@ -487,68 +406,96 @@ class TalosApp(App):
                         break
 
     @work(thread=True, exclusive=True)
-    def _run_compact(self) -> None:
-        sess = self._active_session()
+    def _run_compact(self, sess: ActiveSession) -> None:
+        sess.is_busy = True
+        self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, True)
         try:
             result = handle_command(
                 "/compact",
                 sess.id,
                 sess.messages,
-                self.agent,
+                sess.agent,
                 self.store,
                 checkpoints=self.checkpoints,
                 turn_checkpoints=sess.turn_checkpoints,
             )
             if result.messages is not None:
                 sess.messages = result.messages
+            if result.checkpoints is not None:
+                sess.turn_checkpoints = result.checkpoints
             if result.output:
-                self.call_from_thread(self._append_note, result.output)
+                self.call_from_thread(self._append_note, result.output, sess.id)
         except Exception as e:
-            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)})
+            self.call_from_thread(self._handle_agent_event, "error", {"error": str(e)}, sess.id)
+        finally:
+            sess.is_busy = False
+            self.call_from_thread(self.query_one(SessionTabBar).set_tab_busy, sess.id, False)
 
-    async def _start_md_stream(self) -> None:
-        scroll = self._active_scroll()
+    async def _start_md_stream(self, session_id: str | None = None) -> None:
+        sid = session_id or self.active_session_id
+        sess = self.sessions.get(sid) if sid else None
+        if sess is None:
+            return
+        scroll = self._active_scroll(sid)
         for ind in scroll.query("#thinking-indicator"):
             ind.remove()
-        await scroll.mount(Static(f"[dim]Talos · {self.config.model}[/dim]", classes="assistant-header"))
+        await scroll.mount(Static(f"[dim]Talos · {sess.agent.config.model}[/dim]", classes="assistant-header"))
         md = Markdown("", classes="assistant-msg")
         await scroll.mount(md)
-        self._md_stream = Markdown.get_stream(md)
+        sess.md_stream = Markdown.get_stream(md)
 
-    async def _write_md_delta(self, delta: str) -> None:
-        if self._md_stream is not None:
-            await self._md_stream.write(delta)
-            self._active_scroll().scroll_end(animate=False)
+    async def _write_md_delta(self, delta: str, session_id: str | None = None) -> None:
+        sid = session_id or self.active_session_id
+        sess = self.sessions.get(sid) if sid else None
+        if sess is not None and sess.md_stream is not None:
+            await sess.md_stream.write(delta)
+            self._active_scroll(sid).scroll_end(animate=False)
 
-    async def _stop_md_stream(self) -> None:
-        if self._md_stream is not None:
-            await self._md_stream.stop()
-            self._md_stream = None
+    async def _stop_md_stream(self, session_id: str | None = None) -> None:
+        sid = session_id or self.active_session_id
+        sess = self.sessions.get(sid) if sid else None
+        if sess is not None and sess.md_stream is not None:
+            await sess.md_stream.stop()
+            sess.md_stream = None
 
-    def _on_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
+    def _on_agent_event(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        session_id: str | None = None,
+    ) -> None:
+        sid = session_id or self.active_session_id
         if event_type == "stream_start":
-            self.call_from_thread(self._start_md_stream)
+            self.call_from_thread(self._start_md_stream, sid)
             return
         if event_type == "text_delta":
-            self.call_from_thread(self._write_md_delta, data["delta"])
+            self.call_from_thread(self._write_md_delta, data["delta"], sid)
             return
         if event_type == "stream_end":
-            self.call_from_thread(self._stop_md_stream)
+            self.call_from_thread(self._stop_md_stream, sid)
             return
 
         if threading.get_ident() == self._thread_id:
-            self._handle_agent_event(event_type, data)
+            self._handle_agent_event(event_type, data, sid)
         else:
-            self.call_from_thread(self._handle_agent_event, event_type, data)
+            self.call_from_thread(self._handle_agent_event, event_type, data, sid)
 
-    def _handle_agent_event(self, event_type: str, data: dict[str, Any]) -> None:
-        sess = self._active_session()
-        scroll = self._active_scroll()
+    def _handle_agent_event(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        session_id: str | None = None,
+    ) -> None:
+        sid = session_id or self.active_session_id
+        sess = self.sessions.get(sid) if sid else None
+        if sess is None:
+            return
+        scroll = self._active_scroll(sid)
 
         if event_type == "thinking":
             existing = scroll.query("#thinking-indicator")
             if not existing:
-                self._append_to_chat(ThinkingLoader(id="thinking-indicator"))
+                self._append_to_chat(ThinkingLoader(id="thinking-indicator"), session_id=sid)
             return
 
         for ind in scroll.query("#thinking-indicator"):
@@ -558,12 +505,12 @@ class TalosApp(App):
             name = data.get("name", "")
             if name == "write_todos":
                 return
-            title = _format_tool_title(name, data.get("arguments", {}))
+            title = format_tool_title(name, data.get("arguments", {}))
             card = ToolCard(title=f"⏳ {title}")
             tc_id = data.get("id")
             if tc_id:
                 sess.tool_cards[tc_id] = card
-            self._append_to_chat(card)
+            self._append_to_chat(card, session_id=sid)
         elif event_type == "tool_result":
             name = data.get("name", "")
             if name == "write_todos":
@@ -580,7 +527,7 @@ class TalosApp(App):
                 if card.title.startswith("⏳ "):
                     card.title = "✓ " + card.title[2:] + dur_suffix
             else:
-                self._append_to_chat(ToolCard(title=f"✓ {name}{dur_suffix}", output=output))
+                self._append_to_chat(ToolCard(title=f"✓ {name}{dur_suffix}", output=output), session_id=sid)
         elif event_type == "todos_updated":
             items = data.get("items", [])
             done = sum(1 for t in items if t.status == "done")
@@ -591,43 +538,43 @@ class TalosApp(App):
             }
             lines = [f"{icons.get(t.status, '○')} {t.content}" for t in items]
             header = f"[bold]TODOs ({done}/{len(items)} done)[/bold]\n"
-            self._append_to_chat(Static(header + "\n".join(lines), classes="todo-card"))
+            self._append_to_chat(Static(header + "\n".join(lines), classes="todo-card"), session_id=sid)
         elif event_type == "usage":
             pass
         elif event_type == "assistant":
             if data.get("streamed") is True:
                 return
             content = data.get("content", "")
-            self._append_to_chat(AssistantMessage(content, self.config.model))
+            self._append_to_chat(AssistantMessage(content, sess.agent.config.model), session_id=sid)
         elif event_type == "compacted":
             before = data.get("before", 0)
             after = data.get("after", 0)
-            self._append_note(f"Context compacted ({before} -> {after} messages)")
+            self._append_note(f"Context compacted ({before} -> {after} messages)", session_id=sid)
         elif event_type == "subagent_start":
-            self._append_note("  ↳ [sub-agent] started")
+            self._append_note("  ↳ [sub-agent] started", session_id=sid)
         elif event_type == "subagent_tool":
-            title = _format_tool_title(data.get("name", ""), data.get("arguments", {}))
-            self._append_note(f"  ↳ [sub-agent] {title}")
+            title = format_tool_title(data.get("name", ""), data.get("arguments", {}))
+            self._append_note(f"  ↳ [sub-agent] {title}", session_id=sid)
         elif event_type == "subagent_done":
-            self._append_note("  ↳ [sub-agent] finished")
+            self._append_note("  ↳ [sub-agent] finished", session_id=sid)
         elif event_type == "turn_telemetry":
+            tel = data["telemetry"]
+            entry = asdict(tel)
+            entry["turn_idx"] = sum(1 for m in sess.messages[1:] if m.get("role") == "user")
+            sess.turn_telemetry.append(entry)
             scroll.mount(TelemetryCard(data, classes="telemetry-card"))
             scroll.scroll_end(animate=False)
+        elif event_type == "retry":
+            self._append_note(
+                f"[dim]Retrying ({data.get('reason', '')}, attempt {data.get('attempt', 1)}) in {data.get('delay_s', 0)}s...[/dim]",
+                session_id=sid,
+            )
         elif event_type == "error":
-            self._append_note(f"[red]Error: {data.get('error', '')}[/red]")
+            self._append_note(f"[red]Error: {data.get('error', '')}[/red]", session_id=sid)
 
-    def _approval_bridge(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
-        done = threading.Event()
-        result = ["no"]
-
-        def _on_dismiss(choice: str | None) -> None:
-            result[0] = choice or "no"
-            done.set()
-
-        self.call_from_thread(
-            self.push_screen,
-            ApprovalModal(tool_name, args, reason),
-            _on_dismiss,
-        )
-        done.wait()
-        return result[0]
+    def on_unmount(self) -> None:
+        self._closing = True
+        for s in self.sessions.values():
+            if s.cancel_event is not None:
+                s.cancel_event.set()
+            s.agent.close()
