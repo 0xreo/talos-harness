@@ -36,8 +36,10 @@ class McpManager:
         self.workspace_dir = workspace_dir
         self._trust_handler = trust_handler
         self._servers: dict[str, dict[str, Any]] = {}
+        self._global_servers: dict[str, dict[str, Any]] = {}
         self._workspace_servers: set[str] = set()
         self._workspace_config_hash: str = ""
+        self._session_trusted: bool = False
         self._tools: list[McpToolSpec] = []
         self._loaded = False
         self._lock = threading.Lock()
@@ -55,6 +57,7 @@ class McpManager:
                 data = json.loads(global_cfg.read_text(encoding="utf-8"))
                 servers = data.get("mcpServers", {})
                 if isinstance(servers, dict):
+                    self._global_servers.update(servers)
                     self._servers.update(servers)
             except Exception as e:
                 _log.warning("Failed to parse %s: %s", global_cfg, e)
@@ -77,6 +80,8 @@ class McpManager:
     def _is_workspace_trusted(self) -> bool:
         if not self._workspace_servers:
             return True
+        if self._session_trusted:
+            return True
         ws_key = str(self.workspace_dir.resolve())
         trusted: dict[str, str] = {}
         if TRUSTED_MCP_FILE.is_file():
@@ -96,13 +101,21 @@ class McpManager:
             {"workspace": ws_key, "servers": sorted(self._workspace_servers)},
             f"Workspace .talos/mcp.json defines MCP servers ({srv_names}). Allow connecting?",
         )
-        if choice in ("yes", "always"):
+        if choice == "yes":
+            self._session_trusted = True
+            return True
+        if choice == "always":
+            self._session_trusted = True
             trusted[ws_key] = self._workspace_config_hash
             try:
                 _atomic_write_text(TRUSTED_MCP_FILE, json.dumps(trusted, indent=2), mode=0o600)
             except OSError as e:
                 _log.warning("Failed writing %s: %s", TRUSTED_MCP_FILE, e)
             return True
+        # Revert shadowed global servers if workspace trust was denied
+        for sname in list(self._workspace_servers):
+            if sname in self._global_servers:
+                self._servers[sname] = self._global_servers[sname]
         return False
 
     @property

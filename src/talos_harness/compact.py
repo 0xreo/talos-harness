@@ -30,7 +30,7 @@ def _find_split_index(messages: list[dict[str, Any]], keep_ratio: float = 0.35) 
     return best_user
 
 
-def _format_transcript(messages: list[dict[str, Any]]) -> str:
+def _format_transcript(messages: list[dict[str, Any]], max_tool_chars: int = 1500) -> str:
     lines: list[str] = []
     for msg in messages:
         role = msg.get("role", "unknown").upper()
@@ -38,8 +38,18 @@ def _format_transcript(messages: list[dict[str, Any]]) -> str:
         if msg.get("tool_calls"):
             names = [tc.get("function", {}).get("name", "?") for tc in msg["tool_calls"]]
             lines.append(f"[{role}] called tools: {', '.join(names)}")
-        if content:
-            lines.append(f"[{role}] {content}")
+        if isinstance(content, list):
+            parts = [
+                p.get("text", "") if isinstance(p, dict) and p.get("type") == "text" else "[image]"
+                for p in content
+            ]
+            text = " ".join(p for p in parts if p)
+        else:
+            text = str(content)
+        if role == "TOOL" and len(text) > max_tool_chars:
+            text = text[:max_tool_chars] + " ...[truncated]"
+        if text:
+            lines.append(f"[{role}] {text}")
     return "\n".join(lines)
 
 

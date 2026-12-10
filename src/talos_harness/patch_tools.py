@@ -110,6 +110,9 @@ def str_replace(
     target = _resolve_path(path, cwd, for_write=True)
     if not target.is_file():
         return f"Error: file not found: {path}"
+    if context is not None:
+        if err := context.assert_fresh(target):
+            return err
 
     raw = target.read_bytes().decode("utf-8", errors="replace")
     uses_crlf = "\r\n" in raw
@@ -211,6 +214,9 @@ def apply_patch(
         if op == "delete":
             if not target.is_file():
                 return f"Error: file not found for delete: {rel_path}"
+            if context is not None:
+                if err := context.assert_fresh(target):
+                    return err
             planned_writes.append((target, None, f"Deleted {rel_path}"))
             continue
         if op == "add":
@@ -223,6 +229,9 @@ def apply_patch(
 
         if not target.is_file():
             return f"Error: file not found for update: {rel_path}"
+        if context is not None:
+            if err := context.assert_fresh(target):
+                return err
         raw = target.read_bytes().decode("utf-8", errors="replace")
         uses_crlf = "\r\n" in raw
         updated = raw.replace("\r\n", "\n")

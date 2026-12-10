@@ -42,7 +42,7 @@ def run_subagent(
 
     sub_tools = {
         k: v for k, v in parent_tools.items()
-        if (v.read_only or k == "bash") and k != "task"
+        if v.read_only and k != "task"
     }
     tool_schemas = [t.to_openai_schema() for t in sub_tools.values()]
 
@@ -93,8 +93,9 @@ def run_subagent(
                 on_before_run=lambda n, a: emit("subagent_tool", {"name": n, "arguments": a}),
                 block_ask_tools={"bash"},
             )
-            if raw_str.startswith("__TALOS_IMAGE__:"):
-                _, mime, b64, img_path = raw_str.split(":", 3)
+            img_parts = raw_str.split(":", 3) if name == "read_file" and raw_str.startswith("__TALOS_IMAGE__:") else []
+            if len(img_parts) == 4:
+                _, mime, b64, img_path = img_parts
                 approx_bytes = len(b64) * 3 // 4
                 capped = (
                     f"[Image '{img_path}' ({mime}, ~{approx_bytes} bytes) — "

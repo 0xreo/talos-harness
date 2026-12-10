@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,17 @@ def rewind_step(
     return messages, ckpts, None
 
 
+def _is_synthetic_image_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, list) and content:
+        first = content[0]
+        if isinstance(first, dict) and str(first.get("text", "")).startswith("Attached image from read_file("):
+            return True
+    return False
+
+
 def rewind_turns(
     messages: list[dict[str, Any]],
     steps: int = 1,
@@ -38,7 +50,10 @@ def rewind_turns(
     ckpts = list(checkpoints or [])
     if steps <= 0:
         return messages, ckpts, None
-    user_idxs = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    user_idxs = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "user" and not _is_synthetic_image_msg(m)
+    ]
     if not user_idxs:
         return messages, ckpts, None
 
@@ -106,7 +121,8 @@ class SessionStore:
         self.sessions_dir = sessions_dir
 
     def _path(self, session_id: str) -> Path:
-        return self.sessions_dir / f"{session_id}.json"
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id).lstrip(".") or "default"
+        return self.sessions_dir / f"{safe}.json"
 
     def save(
         self,
@@ -117,6 +133,11 @@ class SessionStore:
         turn_telemetry: list[dict[str, Any]] | None = None,
     ) -> Path:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        talos_dir = self.sessions_dir.parent
+        if talos_dir.name == ".talos":
+            gi = talos_dir / ".gitignore"
+            if not gi.exists():
+                gi.write_text("*\n", encoding="utf-8")
         path = self._path(session_id)
         now = datetime.now(UTC).isoformat()
 

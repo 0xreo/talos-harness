@@ -102,6 +102,16 @@ def render_session_messages(
                     scroll.mount(TelemetryCard({"telemetry": _telemetry_ns(tel_by_turn.pop(current_turn))}, classes="telemetry-card"))
                 current_turn += 1
                 scroll.mount(UserMessage(content))
+            elif isinstance(content, list):
+                text_bits = [
+                    str(p.get("text", ""))
+                    if isinstance(p, dict) and p.get("type") == "text"
+                    else "[image]"
+                    for p in content
+                ]
+                rendered = " ".join(b for b in text_bits if b)
+                if rendered:
+                    scroll.mount(UserMessage(rendered))
         elif role == "assistant":
             if content:
                 scroll.mount(AssistantMessage(str(content), model_label))

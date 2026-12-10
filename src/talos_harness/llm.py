@@ -1,5 +1,7 @@
+import atexit
 import json
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -13,6 +15,31 @@ from talos_harness.config import AgentConfig
 from talos_harness.logs import get_logger
 
 _log = get_logger("llm")
+_REAL_HTTPX_CLIENT = httpx.Client
+_ANTHROPIC_CLIENT: httpx.Client | None = None
+_ANTHROPIC_CLIENT_LOCK = threading.Lock()
+
+
+def _get_anthropic_client() -> httpx.Client | None:
+    """Return a shared pooled httpx.Client when httpx.Client is not monkeypatched."""
+    if httpx.Client is not _REAL_HTTPX_CLIENT:
+        return None
+    global _ANTHROPIC_CLIENT
+    with _ANTHROPIC_CLIENT_LOCK:
+        if _ANTHROPIC_CLIENT is None or _ANTHROPIC_CLIENT.is_closed:
+            _ANTHROPIC_CLIENT = _REAL_HTTPX_CLIENT(timeout=60.0)
+        return _ANTHROPIC_CLIENT
+
+
+def _close_anthropic_client() -> None:
+    global _ANTHROPIC_CLIENT
+    with _ANTHROPIC_CLIENT_LOCK:
+        if _ANTHROPIC_CLIENT is not None and not _ANTHROPIC_CLIENT.is_closed:
+            _ANTHROPIC_CLIENT.close()
+        _ANTHROPIC_CLIENT = None
+
+
+atexit.register(_close_anthropic_client)
 
 
 class ContextOverflowError(Exception):
@@ -55,6 +82,7 @@ def create_client(config: AgentConfig) -> OpenAI:
         base_url=config.base_url or None,
         default_headers=config.default_headers or None,
         timeout=60.0,
+        max_retries=0,
     )
 
 
@@ -68,9 +96,13 @@ def _extract_usage(usage_data: Any) -> UsageStats:
     )
 
 
+_OVERFLOW_RE = re.compile(
+    r"(?i)(context length|too many tokens|maximum context|prompt is too long|exceeds?.*token|too long|reduce the length|input token count)"
+)
+
+
 def _check_overflow(e: BadRequestError) -> None:
-    msg = str(e).lower()
-    if any(k in msg for k in ("context length", "too many tokens", "maximum context")):
+    if getattr(e, "status_code", None) == 413 or _OVERFLOW_RE.search(str(e)):
         raise ContextOverflowError(str(e)) from e
 
 
@@ -114,9 +146,7 @@ def _is_anthropic_target(client: Any, provider: str = "") -> bool:
 
 
 def _extract_anthropic_error_overflow(status_code: int, err_txt: str) -> None:
-    if status_code == 400 and any(
-        k in err_txt.lower() for k in ("context length", "too many tokens", "prompt is too long")
-    ):
+    if status_code in (400, 413) and _OVERFLOW_RE.search(err_txt):
         raise ContextOverflowError(err_txt)
 
 
@@ -162,6 +192,8 @@ def _execute_with_retry(
                     on_retry(attempt + 1, delay, f"HTTP {status}")
                 _sleep_cancellable(delay, cancel_event)
                 continue
+            if status == 413:
+                raise ContextOverflowError(str(e)) from e
             raise
 
 
@@ -187,8 +219,12 @@ class _AnthropicTransport:
     ) -> tuple[_CompatMessage, UsageStats]:
         url = f"{base_url.rstrip('/')}/messages"
         body = _to_anthropic_payload(model, messages, tools, stream=False, max_tokens=max_tokens)
-        with httpx.Client(timeout=60.0) as hc:
-            resp = hc.post(url, headers=self._headers(api_key), json=body)
+        shared = _get_anthropic_client()
+        if shared is not None:
+            resp = shared.post(url, headers=self._headers(api_key), json=body)
+        else:
+            with httpx.Client(timeout=60.0) as hc:
+                resp = hc.post(url, headers=self._headers(api_key), json=body)
         if resp.status_code >= 400:
             _extract_anthropic_error_overflow(resp.status_code, resp.text)
             raise AnthropicAPIError(resp.status_code, resp.text, response=resp)

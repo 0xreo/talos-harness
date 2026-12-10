@@ -8,6 +8,13 @@ from prompt_toolkit.key_binding import KeyBindings
 from talos_harness.commands import COMMANDS
 
 
+class _RedactingFileHistory(FileHistory):
+    def append_string(self, string: str) -> None:
+        if string.lstrip().startswith("/connect"):
+            return
+        super().append_string(string)
+
+
 class SlashCompleter(Completer):
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
@@ -38,7 +45,7 @@ class InputPrompt:
                 event.current_buffer.insert_text("\n")
 
             self.session = PromptSession(
-                history=FileHistory(str(self._history_path)),
+                history=_RedactingFileHistory(str(self._history_path)),
                 completer=SlashCompleter(),
                 key_bindings=kb,
                 complete_while_typing=True,

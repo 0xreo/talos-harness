@@ -62,6 +62,7 @@ class TurnTelemetry:
     total_tool_calls: int
     final_prompt_tokens: int
     steps: list[StepTelemetry] = field(default_factory=list)
+    tool_wall_s: float = 0.0
 
 
 class Agent:
@@ -94,7 +95,9 @@ class Agent:
             if pooled:
                 config.api_key = pooled
         self.client = create_client(config)
+        self._tool_pool = ThreadPoolExecutor(max_workers=8)
         self._compact_failures = 0
+        self._last_compact_fail = 0.0
         sweep_expired_spills(config.workspace_dir / ".talos" / "tmp")
 
         base_prompt = (
@@ -287,8 +290,9 @@ class Agent:
 
     def compact(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self._compact_failures >= 2:
-            # Circuit breaker: fallback to dropping oldest non-system turn without LLM call
-            return self._drop_oldest_safe_turn(messages)
+            if time.monotonic() - self._last_compact_fail <= 300.0:
+                return self._drop_oldest_safe_turn(messages)
+            self._compact_failures = 0
         before = len(messages)
         try:
             new_messages, summary = compact_messages(
@@ -300,6 +304,7 @@ class Agent:
             self._compact_failures = 0
         except Exception:
             self._compact_failures += 1
+            self._last_compact_fail = time.monotonic()
             dropped = self._drop_oldest_safe_turn(messages)
             if len(dropped) < len(messages):
                 new_messages = dropped
@@ -318,6 +323,7 @@ class Agent:
         self.pty_manager.kill_all()
         self.job_registry.kill_all()
         self.mcp_manager.close()
+        self._tool_pool.shutdown(wait=False, cancel_futures=True)
 
     def _is_parallel_safe(self, tc: dict[str, Any]) -> bool:
         name = tc["function"]["name"]
@@ -361,8 +367,9 @@ class Agent:
         )
         t_dur_ms = round((time.perf_counter() - t_start) * 1000, 1)
         image_payload: dict[str, Any] | None = None
-        if raw_str.startswith("__TALOS_IMAGE__:"):
-            _, mime, b64, img_path = raw_str.split(":", 3)
+        img_parts = raw_str.split(":", 3) if name == "read_file" and raw_str.startswith("__TALOS_IMAGE__:") else []
+        if len(img_parts) == 4:
+            _, mime, b64, img_path = img_parts
             capped = f"Loaded image '{img_path}' ({mime})."
             image_payload = {
                 "role": "user",
@@ -422,12 +429,11 @@ class Agent:
                 tool_messages.append(msg)
                 tool_telemetries.append(tel)
             elif is_parallel and len(batch) > 1:
-                with ThreadPoolExecutor(max_workers=min(8, len(batch))) as pool:
-                    futures = [pool.submit(self._run_single_tool, tc, spiller) for tc in batch]
-                    for f in futures:
-                        msg, tel = f.result()
-                        tool_messages.append(msg)
-                        tool_telemetries.append(tel)
+                futures = [self._tool_pool.submit(self._run_single_tool, tc, spiller) for tc in batch]
+                for f in futures:
+                    msg, tel = f.result()
+                    tool_messages.append(msg)
+                    tool_telemetries.append(tel)
             else:
                 for tc in batch:
                     msg, tel = self._run_single_tool(tc, spiller)
@@ -606,6 +612,8 @@ class Agent:
                 step_rec.tools = step_tools_telemetry
                 steps_telemetry.append(step_rec)
 
+            if final_content == "Error: max steps reached":
+                self._emit("error", {"error": final_content})
             self._finalize_turn_telemetry(turn_start, steps_telemetry)
             return final_content
         except CancelledError:

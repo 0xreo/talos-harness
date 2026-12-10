@@ -18,8 +18,16 @@ class ToolOutputSpiller:
         out_path = self.tmp_dir / f"{tool_name}_{uuid.uuid4().hex[:6]}.txt"
         out_path.write_text(text, encoding="utf-8")
 
+        head_n = max(1, int(self.max_chars * 0.6))
+        tail_n = max(0, self.max_chars - head_n)
+        omitted = len(text) - (head_n + tail_n)
+        snippet = (
+            f"{text[:head_n]}\n\n... [{omitted} chars omitted] ...\n\n{text[-tail_n:]}"
+            if tail_n > 0
+            else text[:head_n]
+        )
         return (
-            f"{text[:self.max_chars]}\n\n"
+            f"{snippet}\n\n"
             f"... [Output truncated at {self.max_chars} chars. Full output ({len(text)} chars) "
             f"saved to: {out_path}. "
             f"Use read_file or bash to inspect specific parts before this turn ends.]"
@@ -46,9 +54,18 @@ def strip_old_tool_outputs(messages: list[dict[str, Any]], stub_chars: int = 300
 
     cutoff = user_idxs[-1]
     for msg in messages[:cutoff]:
-        if msg.get("role") == "tool":
+        role = msg.get("role")
+        if role == "tool":
             content = msg.get("content", "")
             if len(content) > stub_chars:
                 saved_match = re.search(r"saved to:\s*(.+?\.txt)(?=\s|\.)", content)
                 saved_note = f"\n[Full output retained at: {saved_match.group(1).strip()}]" if saved_match else ""
                 msg["content"] = content[:stub_chars] + saved_note + "\n... [stripped from earlier turn]"
+        elif role == "user" and isinstance(msg.get("content"), list):
+            cleaned_parts = []
+            for part in msg["content"]:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    cleaned_parts.append({"type": "text", "text": "[image omitted from earlier turn]"})
+                else:
+                    cleaned_parts.append(part)
+            msg["content"] = cleaned_parts

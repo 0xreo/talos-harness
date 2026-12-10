@@ -63,7 +63,11 @@ class AgentConfig:
         context_window: int | None = None
         if raw_ctx:
             try:
-                context_window = int(raw_ctx)
+                parsed_ctx = int(raw_ctx)
+                if parsed_ctx > 0:
+                    context_window = parsed_ctx
+                else:
+                    raise ValueError("must be > 0")
             except ValueError:
                 from talos_harness.logs import get_logger
 
@@ -72,6 +76,15 @@ class AgentConfig:
             context_window = (
                 lookup_context_window(provider, model) if provider and model else None
             ) or 128_000
+        raw_thresh = os.getenv("LLM_COMPACT_THRESHOLD", "").strip()
+        compact_threshold = 0.85
+        if raw_thresh:
+            try:
+                parsed_t = float(raw_thresh)
+                if 0.0 < parsed_t < 1.0:
+                    compact_threshold = parsed_t
+            except ValueError:
+                pass
         shell = os.getenv("TALOS_SHELL", "auto")
         confirm_edits = os.getenv("TALOS_CONFIRM_EDITS", "").strip().lower() in ("1", "true", "yes")
 
@@ -81,6 +94,7 @@ class AgentConfig:
             model=model,
             workspace_dir=workspace_dir or Path.cwd(),
             context_window=context_window,
+            compact_threshold=compact_threshold,
             shell=shell,
             provider=provider,
             default_headers=default_headers,

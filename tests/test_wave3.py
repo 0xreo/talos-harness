@@ -1,5 +1,6 @@
 import base64
 import json
+import sys
 
 import pytest
 
@@ -72,11 +73,12 @@ def test_web_fetch_ssrf_and_multimodal_read(tmp_path):
 
 
 def test_pty_interactive_shell_roundtrip(tmp_path):
-    mgr = InteractiveShellManager(tmp_path, shell_pref="cmd")
+    is_win = sys.platform == "win32"
+    mgr = InteractiveShellManager(tmp_path, shell_pref="cmd" if is_win else "auto")
     try:
-        out1 = mgr.start("cmd", yield_ms=300)
+        out1 = mgr.start("cmd" if is_win else "sh", yield_ms=300)
         sid = out1.split()[1]
-        out2 = mgr.send_input(sid, "echo hello_pty\r\n", yield_ms=400)
+        out2 = mgr.send_input(sid, "echo hello_pty\r\n" if is_win else "echo hello_pty\n", yield_ms=400)
         assert "hello_pty" in out2
         closed = mgr.send_input(sid, close=True)
         assert "closed" in closed

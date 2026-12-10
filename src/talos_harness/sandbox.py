@@ -14,7 +14,16 @@ from pathlib import Path
 from talos_harness.logs import get_logger
 
 _log = get_logger("sandbox")
-SENSITIVE_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+SENSITIVE_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PAT", "_CREDENTIALS")
+SENSITIVE_EXACT_ENV = {
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "PGPASSWORD",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+}
 
 
 @dataclass
@@ -100,7 +109,9 @@ def scrubbed_env() -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().endswith(SENSITIVE_SUFFIXES) and not k.upper().startswith("LLM_")
+        if not k.upper().endswith(SENSITIVE_SUFFIXES)
+        and not k.upper().startswith("LLM_")
+        and k.upper() not in SENSITIVE_EXACT_ENV
     }
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
@@ -108,6 +119,7 @@ def scrubbed_env() -> dict[str, str]:
     env["TERM"] = "dumb"
     env["GIT_PAGER"] = "cat"
     env["MSYS_NO_PATHCONV"] = "1"
+    env["RIPGREP_CONFIG_PATH"] = ""
     return env
 
 
@@ -132,6 +144,11 @@ def _build_bwrap_cmd(
         "bwrap",
         "--ro-bind", "/", "/",
         "--dev", "/dev",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--new-session",
+        "--cap-drop", "ALL",
         "--proc", "/proc",
         "--tmpfs", "/tmp",
         "--bind", ws, ws,
@@ -174,7 +191,8 @@ def _build_seatbelt_cmd(
         "(allow mach-lookup) "
         '(allow file-read* (subpath "/")) '
         f"{' '.join(deny_rules)} "
-        f'(allow file-write* (subpath "{ws}") (subpath "/tmp") (subpath "/private/tmp")) '
+        f'(allow file-write* (subpath "{ws}") (subpath "/tmp") (subpath "/private/tmp") '
+        '(literal "/dev/null") (regex #"^/dev/tty") (regex #"^/dev/fd/")) '
         f"{net_rule}"
     )
     return ["sandbox-exec", "-p", profile, "/bin/bash", "-c", command]
@@ -366,6 +384,21 @@ def kill_proc_tree(proc: subprocess.Popen[str]) -> None:
             _log.debug("Fallback proc.kill() failed for pid=%s: %s", proc.pid, e2)
 
 
+def wrap_argv(
+    command: str,
+    workspace_dir: Path,
+    shell: ShellInfo | None = None,
+    allow_network: bool = False,
+) -> list[str]:
+    backend = detect_backend()
+    active_shell = shell or detect_shell()
+    if backend == "bwrap":
+        return _build_bwrap_cmd(command, workspace_dir, allow_network=allow_network)
+    if backend == "seatbelt":
+        return _build_seatbelt_cmd(command, workspace_dir, allow_network=allow_network)
+    return build_shell_argv(command, active_shell)
+
+
 def run_sandboxed(
     command: str,
     workspace_dir: Path,
@@ -378,15 +411,7 @@ def run_sandboxed(
     background: bool = False,
 ) -> str:
     env = scrubbed_env()
-    backend = detect_backend()
-    active_shell = shell or detect_shell()
-
-    if backend == "bwrap":
-        argv = _build_bwrap_cmd(command, workspace_dir, allow_network=allow_network)
-    elif backend == "seatbelt":
-        argv = _build_seatbelt_cmd(command, workspace_dir, allow_network=allow_network)
-    else:
-        argv = build_shell_argv(command, active_shell)
+    argv = wrap_argv(command, workspace_dir, shell=shell, allow_network=allow_network)
 
     popen_kwargs: dict = {}
     if sys.platform == "win32":

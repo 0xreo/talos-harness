@@ -95,6 +95,15 @@ class SkillManager:
             return f"Error: Skill '{name}' not found. Available: {available}"
         return f"# Skill: {skill.name}\n\n{skill.body}"
 
+    def _copy_no_symlinks(self, src: Path, dest: Path) -> None:
+        src_root = src.resolve()
+        for entry in [src, *src.rglob("*")]:
+            if entry.is_symlink() or not entry.resolve().is_relative_to(src_root):
+                raise ValueError(f"Symlink or path escape detected in skill source: {entry}")
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest, symlinks=True)
+
     def _safe_dest(self, name: str) -> Path:
         if not name or name in (".", "..") or "/" in name or "\\" in name or Path(name).is_absolute():
             raise ValueError(f"Unsafe skill name: {name!r}")
@@ -150,9 +159,7 @@ class SkillManager:
                     if target is None:
                         return f"Error: Could not find skill '{skill_name}' in repository."
                     dest = self._safe_dest(skill_name)
-                    if dest.exists():
-                        shutil.rmtree(dest)
-                    shutil.copytree(target, dest, symlinks=False)
+                    self._copy_no_symlinks(target, dest)
                     installed.append(skill_name)
                 else:
                     repo_slug = clean_url.rstrip("/").removesuffix(".git").split("/")[-1]
@@ -168,9 +175,7 @@ class SkillManager:
                         else:
                             target_name = folder.name
                         dest = self._safe_dest(target_name)
-                        if dest.exists():
-                            shutil.rmtree(dest)
-                        shutil.copytree(folder, dest, symlinks=False)
+                        self._copy_no_symlinks(folder, dest)
                         installed.append(target_name)
 
             self.reload()

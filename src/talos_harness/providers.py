@@ -155,7 +155,8 @@ def detect_provider_from_base_url(base_url: str) -> str | None:
     if not norm:
         return None
     for pid, spec in PROVIDERS.items():
-        if spec.base_url.rstrip("/").lower() in norm or norm in spec.base_url.rstrip("/").lower():
+        spec_base = spec.base_url.rstrip("/").lower()
+        if norm == spec_base or norm.startswith(spec_base + "/"):
             return pid
     return None
 

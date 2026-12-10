@@ -34,18 +34,31 @@ class _HTMLToText(HTMLParser):
         return "\n".join(ln for ln in lines if ln)
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_unsafe_host(hostname: str) -> bool:
     if not hostname or hostname.lower() in ("localhost", "localhost.localdomain"):
         return True
     try:
         infos = socket.getaddrinfo(hostname, None)
     except OSError:
-        return False
+        return True
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+                or ip.is_multicast
+                or ip.is_unspecified
+                or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+            ):
                 return True
         except ValueError:
             continue
@@ -64,6 +77,7 @@ def web_fetch(url: str, max_chars: int = 12_000, max_bytes: int = 2 * 1024 * 102
         with httpx.Client(
             timeout=15.0,
             follow_redirects=False,
+            trust_env=False,
             headers={"User-Agent": "talos-harness/1.0"},
         ) as hc:
             ctype = ""
@@ -148,5 +162,9 @@ def web_search(query: str, max_results: int = 5) -> str:
     out: list[str] = []
     for href, raw_title in matches[:max_results]:
         clean_title = re.sub(r"<[^>]+>", "", raw_title).strip()
+        if "duckduckgo.com/l/" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            if "uddg" in qs and qs["uddg"]:
+                href = urllib.parse.unquote(qs["uddg"][0])
         out.append(f"- {clean_title}\n  {href}")
     return "\n".join(out)

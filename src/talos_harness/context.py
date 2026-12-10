@@ -63,6 +63,21 @@ class ContextManager:
 
         return stale
 
+    def assert_fresh(self, path: Path) -> str | None:
+        if not path.is_file():
+            return None
+        resolved = path.resolve()
+        with self._lock:
+            recorded = self.seen_files.get(resolved)
+        if recorded is None:
+            return f"Error: read {path.name} with read_file before editing it."
+        try:
+            if path.stat().st_mtime != recorded:
+                return f"Error: {path.name} changed on disk since last read. Re-read {path.name} before editing."
+        except OSError:
+            pass
+        return None
+
     def _get_git_info(self) -> str | None:
         now = time.monotonic()
         with self._lock:

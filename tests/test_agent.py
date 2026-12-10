@@ -578,6 +578,7 @@ def test_glob_files_prunes_ignored_dirs(tmp_path):
 def test_tail_seek_job_output_and_session_stat_limit(tmp_path):
     import os
     import subprocess
+    import sys
     import time
 
     from talos_harness.sandbox import BackgroundJobRegistry
@@ -587,7 +588,7 @@ def test_tail_seek_job_output_and_session_stat_limit(tmp_path):
     log_p = tmp_path / "logs" / "big.log"
     log_p.parent.mkdir(parents=True, exist_ok=True)
     log_p.write_text(("A" * 20_000) + "TAIL_MARKER_END", encoding="utf-8")
-    dummy_proc = subprocess.Popen(["python", "-c", "pass"])
+    dummy_proc = subprocess.Popen([sys.executable, "-c", "pass"])
     dummy_proc.wait()
     job = reg.register("echo hi", dummy_proc, log_p)
     out = reg.get_output(job.job_id, tail_chars=30)
@@ -627,3 +628,64 @@ def test_batch_diagnostics_and_single_auth_read(monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "AUTH_FILE", tmp_path / "missing_auth.json")
     providers._connected_fingerprint()
     assert calls == 1
+
+
+def test_claudereview2_correctness_and_headless_cli(monkeypatch, tmp_path, capsys):
+    import json
+    import sys
+
+    from talos_harness import cli
+    from talos_harness.compact import _format_transcript
+    from talos_harness.context import ContextManager
+    from talos_harness.history import ToolOutputSpiller
+    from talos_harness.providers import detect_provider_from_base_url
+    from talos_harness.tools import glob_files, write_file
+
+    # C-1: glob dot-prefixes and non-recursive '*'
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text("name: ci", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("X=1", encoding="utf-8")
+    (tmp_path / "src" / "sub").mkdir(parents=True)
+    (tmp_path / "src" / "top.py").write_text("pass", encoding="utf-8")
+    (tmp_path / "src" / "sub" / "nested.py").write_text("pass", encoding="utf-8")
+
+    assert ".github/workflows/ci.yml" in glob_files(".github/**/*.yml", tmp_path)
+    assert ".env.local" in glob_files(".env*", tmp_path)
+    src_top = glob_files("src/*.py", tmp_path)
+    assert "src/top.py" in src_top and "src/sub/nested.py" not in src_top
+
+    # C-8 & C-9: write_file preserves LF and enforces read-before-edit when context is set
+    ctx = ContextManager(tmp_path)
+    (tmp_path / "lf.txt").write_bytes(b"a\nb\n")
+    err = write_file("lf.txt", "a\nc\n", tmp_path, context=ctx)
+    assert "read lf.txt" in err.lower()
+    ctx.record_file(tmp_path / "lf.txt")
+    ok = write_file("lf.txt", "a\nc\n", tmp_path, context=ctx)
+    assert "Wrote" in ok
+    assert (tmp_path / "lf.txt").read_bytes() == b"a\nc\n"
+
+    # C-3 & C-10: transcript strips images + caps tools; spiller retains head and tail
+    transcript = _format_transcript([
+        {"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]},
+        {"role": "tool", "content": "Z" * 3000},
+    ])
+    assert "data:image/png" not in transcript and "[image]" in transcript
+    assert "...[truncated]" in transcript
+
+    spiller = ToolOutputSpiller(tmp_path / "tmp", max_chars=20)
+    capped = spiller.cap("HEAD123456" + ("M" * 50) + "TAIL9876", "bash")
+    assert "HEAD12" in capped and "TAIL9876" in capped
+
+    # C-19: detect_provider_from_base_url does not match partial URLs backwards
+    assert detect_provider_from_base_url("https://api.groq.com") is None
+    assert detect_provider_from_base_url("https://api.groq.com/openai/v1") == "groq"
+
+    # Headless -p --output-format json
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_BASE_URL", "https://x/v1")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setattr("talos_harness.agent.Agent.run_turn", lambda self, msgs: "headless ok")
+    monkeypatch.setattr(sys, "argv", ["talos", "-d", str(tmp_path), "-p", "hi", "--output-format", "json"])
+    cli.main()
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["result"] == "headless ok"

@@ -1,4 +1,5 @@
 import argparse
+import json
 import shutil
 import signal
 import threading
@@ -182,6 +183,13 @@ def main() -> None:
     parser.add_argument("-r", "--resume", help="Resume an existing session by ID")
     parser.add_argument("-m", "--model", help="Override LLM_MODEL for this run")
     parser.add_argument("-d", "--dir", type=Path, help="Override workspace directory")
+    parser.add_argument("-p", "--prompt", help="Run non-interactively with a single prompt and exit")
+    parser.add_argument(
+        "--output-format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format for headless -p mode",
+    )
     parser.add_argument("--plain", action="store_true", help="Use plain Rich REPL instead of Textual TUI")
     args = parser.parse_args()
 
@@ -194,6 +202,22 @@ def main() -> None:
         ctx_win = lookup_context_window(config.provider, config.model)
         if ctx_win:
             config.context_window = ctx_win
+
+    if args.prompt is not None:
+        agent = Agent(config)
+        try:
+            msgs: list[dict[str, Any]] = [
+                {"role": "system", "content": agent.system_prompt},
+                {"role": "user", "content": args.prompt},
+            ]
+            reply = agent.run_turn(msgs)
+            if args.output_format == "json":
+                print(json.dumps({"model": config.model, "result": reply}))
+            else:
+                print(reply)
+        finally:
+            agent.close()
+        return
 
     if not args.plain:
         from talos_harness.tui import TalosApp

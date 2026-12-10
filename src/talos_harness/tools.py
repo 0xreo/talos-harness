@@ -19,7 +19,7 @@ from talos_harness.patch_tools import (
     str_replace,
 )
 from talos_harness.path_utils import _format_diff_snippet, _resolve_path
-from talos_harness.sandbox import BackgroundJobRegistry, ShellInfo, run_sandboxed
+from talos_harness.sandbox import BackgroundJobRegistry, ShellInfo, run_sandboxed, scrubbed_env
 from talos_harness.skills import SkillManager
 from talos_harness.todos import TodoItem, TodoManager
 from talos_harness.web_tools import web_fetch, web_search
@@ -103,6 +103,7 @@ def run_shell(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=scrubbed_env(),
         )
     except subprocess.TimeoutExpired:
         return f"Error: command timed out after {timeout}s"
@@ -124,9 +125,15 @@ def write_file(
     context: ContextManager | None = None,
 ) -> str:
     target = _resolve_path(path, cwd, for_write=True)
-    before = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+    if context is not None and target.is_file():
+        if err := context.assert_fresh(target):
+            return err
+    raw_before = target.read_bytes() if target.is_file() else b""
+    before = raw_before.decode("utf-8", errors="replace") if raw_before else ""
+    nl = "\r\n" if b"\r\n" in raw_before else "\n"
+    normalized = content.replace("\r\n", "\n").replace("\n", nl)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    target.write_bytes(normalized.encode("utf-8"))
     if context is not None:
         context.record_file(target)
     msg = f"Wrote {len(content)} characters to {path}"
@@ -187,14 +194,28 @@ def read_file(
     return f"{header}\n{body}{footer}"
 
 
-def _glob_match(rel_posix: str, pat: str) -> bool:
-    if fnmatch.fnmatch(rel_posix, pat):
-        return True
-    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-        return True
-    if "/**/" in pat and fnmatch.fnmatch(rel_posix, pat.replace("/**/", "/")):
-        return True
-    return False
+def _compile_glob_regex(pat: str) -> re.Pattern[str]:
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            parts.append("(?:.+/)?")
+            i += 3
+        elif pat[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pat[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
 
 
 def glob_files(
@@ -208,7 +229,10 @@ def glob_files(
         return f"Error: directory not found: {path}"
 
     root = cwd.resolve()
-    pat = pattern.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    pat_re = _compile_glob_regex(pat)
     top_only = "/" not in pat and "**" not in pat
     matches: list[Path] = []
     for dp, dns, fns in os.walk(base):
@@ -220,7 +244,7 @@ def glob_files(
         for fn in fns:
             p = dp_path / fn
             rel_base = p.relative_to(base).as_posix()
-            if _glob_match(rel_base, pat):
+            if pat_re.match(rel_base):
                 matches.append(p)
 
     if not matches:

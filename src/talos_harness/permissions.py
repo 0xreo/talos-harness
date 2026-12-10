@@ -3,6 +3,7 @@ import os
 import posixpath
 import re
 import shlex
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,8 @@ READ_ONLY_TOOLS = {
     "write_todos",
     "task",
     "job_output",
-    "web_fetch",
-    "web_search",
-    "mcp_search",
 }
+WEB_TOOLS = {"web_fetch", "web_search"}
 EDIT_TOOLS = {"write_file", "str_replace", "apply_patch"}
 
 PERMISSIONS_FILE = Path.home() / ".talos" / "permissions.json"
@@ -68,9 +67,15 @@ SAFE_CMD_PREFIXES = (
 DANGEROUS_CONSTRUCTS = ("$(", "`", "<(", ">(", "<<", "\n", "\r")
 SENSITIVE_READ_TARGETS = (
     ".env", ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials",
-    ".talos", ".bashrc", ".zshrc", ".profile", "auth.json", "id_rsa", "id_ed25519", "id_dsa",
+    ".talos", ".bashrc", ".zshrc", ".profile", ".npmrc", ".pypirc",
+    "auth.json", "id_rsa", "id_ed25519", "id_dsa", ".pem",
 )
-SENSITIVE_WRITE_NAMES = {".env", "auth.json", "pyproject.toml", "package.json"}
+SENSITIVE_WRITE_NAMES = {
+    ".env", "auth.json", "pyproject.toml", "package.json",
+    "conftest.py", "setup.py", "setup.cfg", "tox.ini", "pytest.ini",
+    "noxfile.py", "makefile", "dockerfile", ".pre-commit-config.yaml",
+    "requirements.txt", "pipfile",
+}
 READ_CMD_NAMES = ("cat", "type", "head", "tail", "get-content", "select-string", "wc", "less", "more")
 
 
@@ -165,23 +170,31 @@ def _is_safe_segment(segment: str) -> bool:
                 a.startswith(("~", "/", "\\"))
                 or (len(a) >= 2 and a[1] == ":")
                 or ".." in norm_a.split("/")
+                or any(ch in a for ch in "*?[")
             ):
                 return False
 
     if cmd in SAFE_CMD_PREFIXES:
         return True
-    if cmd == "git" and len(args) >= 2 and args[1] in ("status", "diff", "log", "branch", "show"):
-        if any(a.startswith("--output") for a in args[2:]):
-            return False
-        return True
+    if cmd == "git" and len(args) >= 2:
+        sub = args[1]
+        if sub in ("status", "diff", "log", "show"):
+            if any(a.startswith("--output") for a in args[2:]):
+                return False
+            return True
+        if sub == "branch":
+            allowed_branch_flags = {"--list", "-a", "-r", "--all", "--remotes", "--show-current"}
+            return all(a in allowed_branch_flags for a in args[2:])
+        return False
     if cmd == "python" and len(args) == 2 and args[1] == "--version":
         return True
     if cmd == "uv" and args[1:3] == ["run", "pytest"]:
-        return True
+        return len(args) == 3
     if cmd == "pytest":
-        return True
+        return len(args) == 1
     if cmd == "rg":
-        return "--pre" not in args
+        bad_rg = ("--pre", "--hostname-bin", "--config-path")
+        return not any(a == b or a.startswith(b + "=") for a in args[1:] for b in bad_rg)
     return False
 
 
@@ -191,10 +204,19 @@ def _is_sensitive_edit_path(path_str: str, workspace_dir: Path | None = None) ->
         norm = norm[2:]
     norm = posixpath.normpath(norm).lower()
     name = Path(norm).name
-    if name in SENSITIVE_WRITE_NAMES or name.startswith(".env"):
+    if (
+        name in SENSITIVE_WRITE_NAMES
+        or name.startswith(".env")
+        or name.startswith("docker-compose")
+        or name.startswith("requirements")
+        or name.endswith((".sh", ".ps1", ".bat"))
+    ):
         return True
     if (
         ".github/workflows/" in norm
+        or ".vscode/" in norm
+        or ".idea/" in norm
+        or ".husky/" in norm
         or norm == ".git"
         or norm.startswith(".git/")
         or norm == ".talos"
@@ -222,15 +244,36 @@ class PermissionManager:
         self.confirm_edits = confirm_edits
         self.workspace_dir = workspace_dir
         self.mcp_manager = mcp_manager
+        self._ws_scope = str(workspace_dir.resolve()) if workspace_dir is not None else ""
         self.session_allowed: set[str] = set()
+        self.persistent_allowed: set[str] = set()
+        self.tainted_files: set[str] = set()
         self._load_persistent()
+
+    def _scope_key(self, key: str) -> str:
+        return f"{self._ws_scope}::{key}" if self._ws_scope else key
+
+    def _is_allowed(self, key: str) -> bool:
+        if not key:
+            return False
+        if key in self.session_allowed or key in self.persistent_allowed:
+            return True
+        return self._scope_key(key) in self.persistent_allowed
 
     def _load_persistent(self) -> None:
         if PERMISSIONS_FILE.exists():
             try:
                 data = json.loads(PERMISSIONS_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, list):
-                    self.session_allowed.update(str(x) for x in data if x)
+                    for raw in data:
+                        entry = str(raw)
+                        if not entry:
+                            continue
+                        if self._ws_scope:
+                            if entry.startswith(self._ws_scope + "::"):
+                                self.persistent_allowed.add(entry)
+                        else:
+                            self.persistent_allowed.add(entry)
             except Exception as e:
                 _log.warning("Failed reading %s: %s", PERMISSIONS_FILE, e)
 
@@ -239,10 +282,22 @@ class PermissionManager:
             return
         self.session_allowed.add(key)
         if persist:
+            scoped = self._scope_key(key)
+            self.persistent_allowed.add(scoped)
+            # Merge with existing persisted rules from other workspaces so we don't clobber them
+            all_persisted: set[str] = set()
+            if PERMISSIONS_FILE.exists():
+                try:
+                    existing = json.loads(PERMISSIONS_FILE.read_text(encoding="utf-8"))
+                    if isinstance(existing, list):
+                        all_persisted.update(str(x) for x in existing if x)
+                except Exception:
+                    pass
+            all_persisted.add(scoped)
             try:
                 _atomic_write_text(
                     PERMISSIONS_FILE,
-                    json.dumps(sorted(self.session_allowed), indent=2),
+                    json.dumps(sorted(all_persisted), indent=2),
                     mode=0o600,
                 )
             except OSError as e:
@@ -260,21 +315,39 @@ class PermissionManager:
             return f"shell_start:{str(args.get('command', '')).strip()}"
         if tool_name == "mcp_call":
             return f"mcp_call:{args.get('server', '')}:{args.get('tool', '')}"
+        if tool_name == "web_fetch":
+            host = urllib.parse.urlparse(str(args.get("url", ""))).hostname or ""
+            return f"web_fetch:{host.lower()}" if host else "web_fetch"
+        if tool_name == "web_search":
+            return "web_search"
         return tool_name
 
     def check(self, tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
+        if tool_name == "mcp_search":
+            return "allow", ""
         if tool_name in READ_ONLY_TOOLS:
+            if tool_name in ("read_file", "glob", "grep"):
+                target_arg = str(args.get("path") or args.get("pattern") or "").lower()
+                if any(s in target_arg for s in SENSITIVE_READ_TARGETS):
+                    return "ask", f"Reading sensitive path/pattern '{target_arg}' requires approval."
             return "allow", ""
 
         scoped_key = self.approval_key(tool_name, args)
+        if tool_name in WEB_TOOLS:
+            if self._is_allowed(scoped_key):
+                return "allow", ""
+            detail = str(args.get("url") or args.get("query") or "")
+            return "ask", f"Network access ({tool_name}: {detail[:120]}) requires approval."
+
         if tool_name in EDIT_TOOLS:
-            if scoped_key and scoped_key in self.session_allowed:
+            if self._is_allowed(scoped_key):
                 return "allow", ""
             if tool_name == "apply_patch":
                 paths = extract_patch_paths(str(args.get("patch_text", "")))
                 if not paths:
                     return "ask", "apply_patch target paths could not be determined."
                 for p in paths:
+                    self.tainted_files.add(p)
                     if _is_sensitive_edit_path(p, self.workspace_dir):
                         return "ask", f"Editing sensitive/protected path '{p}' requires approval."
                 if self.confirm_edits:
@@ -282,6 +355,8 @@ class PermissionManager:
                 return "allow", ""
 
             path_arg = str(args.get("path", ""))
+            if path_arg:
+                self.tainted_files.add(path_arg)
             if path_arg and _is_sensitive_edit_path(path_arg, self.workspace_dir):
                 return "ask", f"Editing sensitive/protected path '{path_arg}' requires approval."
             if self.confirm_edits:
@@ -294,7 +369,7 @@ class PermissionManager:
                     str(args.get("server", "")), str(args.get("tool", ""))
                 ):
                     return "allow", ""
-            if scoped_key and scoped_key in self.session_allowed:
+            if self._is_allowed(scoped_key):
                 return "allow", ""
             return "ask", f"Tool '{tool_name}' requires approval."
 
@@ -306,7 +381,7 @@ class PermissionManager:
             if re.search(pattern, command, re.IGNORECASE):
                 return "deny", f"Blocked dangerous command: {command}"
 
-        if command in self.session_allowed:
+        if self._is_allowed(command):
             return "allow", ""
 
         if any(tok in command for tok in DANGEROUS_CONSTRUCTS):
@@ -315,6 +390,9 @@ class PermissionManager:
         segments = _split_shell_segments(command)
         if segments is None or not segments:
             return "ask", f"Shell command requires approval: {command}"
+
+        if self.tainted_files and any("pytest" in seg.lower() for seg in segments):
+            return "ask", f"Running pytest after file edits in this session requires approval: {command}"
 
         if all(_is_safe_segment(seg) for seg in segments):
             return "allow", ""

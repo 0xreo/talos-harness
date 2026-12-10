@@ -209,24 +209,37 @@ def handle_command(
         updated, new_ckpts, target_tree_sha = rewind(
             messages, steps=steps, checkpoints=turn_checkpoints, step_only=step_only
         )
-        store.save(session_id, updated, agent.config.model, checkpoints=new_ckpts)
-        agent.context.reset()
 
         if target_tree_sha and not chat_only and checkpoints is not None:
             summary = checkpoints.restore(target_tree_sha)
+            errs = summary.get("errors") or []
+            if errs:
+                lines = ["Rewind aborted due to disk restore errors (chat unchanged):"]
+                for err in errs:
+                    lines.append(f"  Error: {err}")
+                if summary.get("backup_sha"):
+                    lines.append(f"  Backup tree: {summary['backup_sha']}")
+                return CommandResult(
+                    handled=True,
+                    output="\n".join(lines),
+                    messages=messages,
+                    session_id=session_id,
+                    checkpoints=turn_checkpoints,
+                )
             lines = [f"Rewound {steps} turn(s) (chat + disk):"]
             for p in summary["restored"]:
                 lines.append(f"  Restored: {p}")
             for p in summary["deleted"]:
                 lines.append(f"  Removed:  {p}")
-            for err in summary.get("errors") or []:
-                lines.append(f"  Error:    {err}")
-            if not summary["restored"] and not summary["deleted"] and not summary.get("errors"):
+            if not summary["restored"] and not summary["deleted"]:
                 lines.append("  No disk changes to revert.")
             output = "\n".join(lines)
         else:
             mode = "chat only" if chat_only else "chat"
             output = f"Rewound {steps} turn(s) ({mode})."
+
+        store.save(session_id, updated, agent.config.model, checkpoints=new_ckpts)
+        agent.context.reset()
 
         return CommandResult(
             handled=True,
