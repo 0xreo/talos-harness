@@ -1,3 +1,4 @@
+import copy
 import threading
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any
@@ -10,16 +11,20 @@ from textual.widgets import OptionList, Static, TextArea
 from talos_harness.commands import handle_command
 from talos_harness.logs import get_logger
 from talos_harness.providers import invalidate_model_cache
+from talos_harness.session import _is_synthetic_image_msg, new_session_id
 from talos_harness.tui.modals import (
     ApprovalModal,
     CommandPaletteModal,
     ConnectKeyModal,
+    MessageActionsModal,
     ModelSelectModal,
     ProviderSelectModal,
 )
+from talos_harness.tui.session_view import repair_orphaned_tool_calls
 from talos_harness.tui.tabs import SessionTabBar
 from talos_harness.tui.widgets import (
     AtFilePopup,
+    MessageClicked,
     PromptInput,
     QuickActionsBox,
     SlashPopup,
@@ -53,6 +58,15 @@ class TalosActionsMixin:
         def exit(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_from_thread(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_later(self, *args: Any, **kwargs: Any) -> Any: ...
+        def copy_to_clipboard(self, text: str) -> None: ...
+        def create_session_tab(
+            self,
+            session_id: str | None = None,
+            title: str = "New Session",
+            messages: list[dict[str, Any]] | None = None,
+            turn_checkpoints: list[dict[str, Any]] | None = None,
+            turn_telemetry: list[dict[str, Any]] | None = None,
+        ) -> str: ...
         def _active_session(self) -> ActiveSession: ...
         def _active_scroll(self, session_id: str | None = None) -> Any: ...
         def _rekey_session(self, sess: ActiveSession, new_id: str, new_title: str | None = None) -> None: ...
@@ -110,6 +124,114 @@ class TalosActionsMixin:
 
     def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         self._handle_user_submission(event.text)
+
+    def on_message_clicked(self, event: MessageClicked) -> None:
+        sess = self._active_session()
+        scroll = self._active_scroll(sess.id)
+        turn_num = 0
+        total_turns = 0
+        for child in scroll.children:
+            if isinstance(child, UserMessage):
+                total_turns += 1
+            if child is event.widget:
+                turn_num = total_turns
+
+        def _on_action(action: str | None) -> None:
+            if action:
+                self._execute_message_action(action, event.widget, event.text, turn_num, total_turns)
+
+        self.push_screen(MessageActionsModal(), _on_action)
+
+    def _execute_message_action(
+        self,
+        action: str,
+        widget: Any,
+        text: str,
+        turn_num: int,
+        total_turns: int,
+    ) -> None:
+        sess = self._active_session()
+        scroll = self._active_scroll(sess.id)
+        if action == "jump":
+            scroll.scroll_to_widget(widget, top=True, animate=True)
+            return
+        if action == "copy":
+            self.copy_to_clipboard(text)
+            self.notify("Copied message to clipboard")
+            return
+
+        real_user_idxs = [
+            i for i, m in enumerate(sess.messages)
+            if m.get("role") == "user" and not _is_synthetic_image_msg(m)
+        ]
+        if turn_num <= 0 or turn_num > len(real_user_idxs):
+            return
+        user_msg_idx = real_user_idxs[turn_num - 1]
+
+        if action == "revert":
+            if sess.is_busy:
+                self.notify("Cannot revert while a turn is running.", severity="warning")
+                return
+            steps = max(1, total_turns - turn_num + 1)
+            reverted_prompt = sess.messages[user_msg_idx].get("content", "")
+            result = handle_command(
+                f"/rewind {steps}",
+                sess.id,
+                sess.messages,
+                sess.agent,
+                self.store,
+                checkpoints=self.checkpoints,
+                turn_checkpoints=sess.turn_checkpoints,
+            )
+            if result.messages is not None:
+                sess.messages = result.messages
+            if result.checkpoints is not None:
+                sess.turn_checkpoints = result.checkpoints
+            if "aborted" in result.output.lower():
+                self.notify(result.output, severity="error")
+                return
+            if len(sess.messages) <= 1:
+                self._active_scroll(sess.id).remove_children()
+                self._exit_chat_mode()
+            else:
+                self._render_loaded_session(session_id=sess.id, model=sess.agent.config.model)
+            if isinstance(reverted_prompt, str) and reverted_prompt:
+                inp = self.query_one("#prompt-input", PromptInput)
+                inp.text = reverted_prompt
+                inp.focus()
+            if result.output:
+                self._append_note(result.output, session_id=sess.id)
+            return
+
+        if action == "fork":
+            if isinstance(widget, UserMessage):
+                cut_end = user_msg_idx + 1
+            else:
+                cut_end = real_user_idxs[turn_num] if turn_num < len(real_user_idxs) else len(sess.messages)
+            forked_msgs = copy.deepcopy(sess.messages[:cut_end])
+            repair_orphaned_tool_calls(forked_msgs)
+            forked_ckpts = [
+                copy.deepcopy(c)
+                for c in sess.turn_checkpoints
+                if c.get("user_idx", 0) < len(forked_msgs)
+            ]
+            fork_id = new_session_id()
+            base_title = sess.title if sess.title != "New Session" else "Fork"
+            fork_title = f"{base_title} (fork)"[:24]
+            self.store.save(
+                fork_id,
+                forked_msgs,
+                sess.agent.config.model,
+                checkpoints=forked_ckpts,
+            )
+            self.create_session_tab(
+                session_id=fork_id,
+                title=fork_title,
+                messages=forked_msgs,
+                turn_checkpoints=forked_ckpts,
+            )
+            self._render_loaded_session(session_id=fork_id, model=sess.agent.config.model)
+            self.notify(f"Forked session {fork_id}")
 
     def action_run_slash(self, cmd: str) -> None:
         self._handle_user_submission(cmd)

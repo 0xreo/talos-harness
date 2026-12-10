@@ -518,3 +518,102 @@ class CommandPaletteModal(ModalScreen[str | None]):
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)
+
+
+MESSAGE_ACTIONS: list[tuple[str, str, str]] = [
+    ("jump", "Jump to", "view message in session"),
+    ("revert", "Revert", "undo messages and file changes"),
+    ("copy", "Copy", "message text to clipboard"),
+    ("fork", "Fork", "create a new session"),
+]
+
+
+class MessageActionsModal(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    MessageActionsModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #msg-action-box {
+        width: 66;
+        height: auto;
+        max-height: 14;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2;
+    }
+    #msg-action-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #msg-action-filter {
+        width: 1fr;
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #f4f4f5;
+    }
+    #msg-action-filter:focus {
+        border: none;
+    }
+    #msg-action-esc {
+        width: auto;
+        color: #71717a;
+        padding-left: 2;
+    }
+    #msg-action-list {
+        background: transparent;
+        border: none;
+        height: auto;
+        max-height: 8;
+        padding: 0;
+    }
+    #msg-action-list > .option-list--option-highlighted {
+        background: #263448;
+        color: #ffffff;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "Close")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="msg-action-box"):
+            with Horizontal(id="msg-action-header"):
+                yield Input(placeholder="Search actions", id="msg-action-filter")
+                yield Static("esc", id="msg-action-esc")
+            yield OptionList(id="msg-action-list")
+
+    def on_mount(self) -> None:
+        self._populate("")
+        self.query_one("#msg-action-filter", Input).focus()
+
+    def _populate(self, query: str) -> None:
+        opt_list = self.query_one("#msg-action-list", OptionList)
+        opt_list.clear_options()
+        q = query.lower().strip()
+        first_idx: int | None = None
+        for action_id, label, desc in MESSAGE_ACTIONS:
+            if q and q not in label.lower() and q not in desc.lower():
+                continue
+            if first_idx is None:
+                first_idx = opt_list.option_count
+            opt_list.add_option(Option(f"  [bold]{label}[/bold] [dim]{desc}[/dim]", id=action_id))
+        if first_idx is not None:
+            opt_list.highlighted = first_idx
+        else:
+            opt_list.add_option(Option("  [dim]No matching actions[/dim]", disabled=True))
+
+    def on_key(self, event: events.Key) -> None:
+        opt_list = self.query_one("#msg-action-list", OptionList)
+        _handle_filter_list_key(self, event, opt_list, "msg-action-filter", self.dismiss)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "msg-action-filter":
+            self._populate(event.value)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id:
+            self.dismiss(str(event.option.id))
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)

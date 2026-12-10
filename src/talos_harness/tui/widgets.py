@@ -390,11 +390,26 @@ class PromptCard(Vertical):
         )
 
 
+class MessageClicked(Message):
+    """Emitted when the user clicks a conversation message."""
+
+    def __init__(self, widget: Any, text: str, role: str) -> None:
+        super().__init__()
+        self.widget = widget
+        self.text = text
+        self.role = role
+
+
 class UserMessage(Static):
     def __init__(self, text: str, **kwargs: Any) -> None:
+        self.msg_text = text
         ts = datetime.now().strftime("%H:%M:%S")
         body = f"[bold #5b8af5]You[/bold #5b8af5] [dim]{ts}[/dim]\n{text}"
         super().__init__(body, classes="user-msg", **kwargs)
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(MessageClicked(self, self.msg_text, "user"))
 
 
 class AssistantMessage(Vertical):
@@ -405,6 +420,16 @@ class AssistantMessage(Vertical):
 
     def compose(self):
         yield Markdown(self.content)
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        text = self.content
+        if not text:
+            try:
+                text = self.query_one(Markdown).source
+            except Exception:
+                text = ""
+        self.post_message(MessageClicked(self, text, "assistant"))
 
 
 class ToolCard(Collapsible):

@@ -442,8 +442,9 @@ class TalosApp(TalosActionsMixin, App):
         scroll = self._active_scroll(sid)
         for ind in scroll.query("#thinking-indicator"):
             ind.remove()
-        md = Markdown("", classes="assistant-msg")
-        await scroll.mount(md)
+        msg_widget = AssistantMessage("")
+        await scroll.mount(msg_widget)
+        md = msg_widget.query_one(Markdown)
         sess.md_stream = Markdown.get_stream(md)
 
     async def _write_md_delta(self, delta: str, session_id: str | None = None) -> None:

@@ -213,3 +213,55 @@ async def test_tool_group_collapses_and_expands_on_click(tmp_path):
         app._handle_agent_event("assistant", {"content": sample_md, "streamed": False}, sid)
         await pilot.pause()
         assert len(list(app.query(".assistant-msg"))) >= 1
+
+
+@pytest.mark.anyio
+async def test_message_click_modal_and_actions(tmp_path):
+    from talos_harness.tui.modals import MessageActionsModal
+    from talos_harness.tui.widgets import AssistantMessage, MessageClicked, PromptInput, UserMessage
+
+    store = SessionStore(tmp_path / ".talos" / "sessions")
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "first prompt"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second prompt"},
+        {"role": "assistant", "content": "second answer"},
+    ]
+    store.save("s1", msgs, "m1")
+
+    cfg = AgentConfig(api_key="k", base_url="https://x/v1", model="m1", workspace_dir=tmp_path)
+    app = TalosApp(cfg, resume_id="s1")
+    async with app.run_test() as pilot:
+        scroll = app._active_scroll("s1")
+        user_widgets = list(scroll.query(UserMessage))
+        asst_widgets = list(scroll.query(AssistantMessage))
+        assert len(user_widgets) == 2 and len(asst_widgets) == 2
+
+        # Clicking a message opens MessageActionsModal
+        user_widgets[0].post_message(MessageClicked(user_widgets[0], "first prompt", "user"))
+        await pilot.pause()
+        assert isinstance(app.screen, MessageActionsModal)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Copy copies message text
+        copied = []
+        app.copy_to_clipboard = lambda t: copied.append(t)  # type: ignore[method-assign]
+        app._execute_message_action("copy", asst_widgets[0], "first answer", 1, 2)
+        assert copied == ["first answer"]
+
+        # Fork creates a new tab sliced up to turn 1 assistant
+        app._execute_message_action("fork", asst_widgets[0], "first answer", 1, 2)
+        await pilot.pause()
+        assert len(app.sessions) == 2
+        fork_sess = app._active_session()
+        assert len(fork_sess.messages) == 3
+
+        # Switch back to s1 and revert from turn 2 -> restores 'second prompt' into input
+        app.switch_to_session("s1")
+        await pilot.pause()
+        app._execute_message_action("revert", user_widgets[1], "second prompt", 2, 2)
+        await pilot.pause()
+        assert len(app.sessions["s1"].messages) == 3
+        assert app.query_one("#prompt-input", PromptInput).text == "second prompt"
