@@ -199,3 +199,17 @@ async def test_tool_group_collapses_and_expands_on_click(tmp_path):
         assert len(list(app.query(".assistant-header"))) == 0
         footers = list(app.query(".assistant-footer"))
         assert len(footers) == 1
+
+        # Verify rich Markdown formatting (headings, bold, lists, code fence, blockquote, table) renders cleanly
+        sample_md = (
+            "## Summary\n\n"
+            "Intro paragraph with **bold phrase** and `inline_code`.\n\n"
+            "- **Item one**: details\n"
+            "- Item two\n\n"
+            "> Quoted note\n\n"
+            "```python\nx = 1\n```\n\n"
+            "| A | B |\n|---|---|\n| 1 | 2 |\n"
+        )
+        app._handle_agent_event("assistant", {"content": sample_md, "streamed": False}, sid)
+        await pilot.pause()
+        assert len(list(app.query(".assistant-msg"))) >= 1

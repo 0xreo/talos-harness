@@ -112,7 +112,8 @@ class Agent:
             "For broad codebase exploration or multi-file research, use the task tool to delegate "
             "to a sub-agent so you keep your own context clean. "
             "Do not create a memory/ folder unless the user explicitly asks you to create such. "
-            "When the user asks you to inspect, compare, or research multiple components or directories, you MUST emit multiple task tool calls simultaneously in a single response so they execute in parallel."
+            "When the user asks you to inspect, compare, or research multiple components or directories, you MUST emit multiple task tool calls simultaneously in a single response so they execute in parallel. "
+            "Format multi-part answers cleanly with short sections, concise bullet points, and **bold** key phrases for readability."
         )
         base_prompt = f"{base_prompt}\n\n{format_env_context(config.workspace_dir, self.shell_info)}"
         proj_docs = load_project_instructions(config.workspace_dir)

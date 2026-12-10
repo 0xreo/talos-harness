@@ -223,8 +223,78 @@ Screen.in-chat #landing-spacer {
 
 .assistant-msg {
     margin: 0 0 1 0;
-    padding: 0;
+    padding: 0 1;
     height: auto;
+    color: #e4e4e7;
+}
+
+.assistant-msg Markdown {
+    padding: 0;
+    margin: 0;
+    color: #e4e4e7;
+}
+
+.assistant-msg MarkdownH1,
+.assistant-msg MarkdownH2,
+.assistant-msg MarkdownH3,
+.assistant-msg MarkdownH4 {
+    content-align: left middle;
+    text-align: left;
+    background: transparent;
+    color: #8b9cf4;
+    text-style: bold;
+    margin: 1 0 1 0;
+    padding: 0;
+}
+
+.assistant-msg MarkdownParagraph {
+    margin: 0 0 1 0;
+    color: #e4e4e7;
+}
+
+.assistant-msg MarkdownBulletList,
+.assistant-msg MarkdownOrderedList {
+    margin: 0 0 1 0;
+    padding: 0;
+}
+
+.assistant-msg MarkdownBullet {
+    color: #71717a;
+}
+
+.assistant-msg MarkdownBlockQuote {
+    background: #121215;
+    border-left: solid #3f3f46;
+    color: #a1a1aa;
+    padding: 0 1;
+    margin: 0 0 1 0;
+}
+
+.assistant-msg MarkdownFence {
+    background: #121216;
+    border-left: solid #27272a;
+    padding: 1 2;
+    margin: 0 0 1 0;
+}
+
+.assistant-msg MarkdownHorizontalRule {
+    color: #27272a;
+    margin: 1 0;
+}
+
+.assistant-msg MarkdownBlock > .strong {
+    color: #e2a866;
+    text-style: bold;
+}
+
+.assistant-msg MarkdownBlock > .em {
+    color: #d4d4d8;
+    text-style: italic;
+}
+
+.assistant-msg MarkdownBlock > .code_inline {
+    background: #18181b;
+    color: #d4d4d8;
 }
 
 .tool-group {
