@@ -552,8 +552,9 @@ def test_session_store_telemetry_persistence_and_render(tmp_path):
     from talos_harness.tui.session_view import _telemetry_ns
 
     card = TelemetryCard({"telemetry": _telemetry_ns(loaded["turn_telemetry"][0])})
-    rendered = card.render()
-    assert rendered.row_count == 3
+    rendered = card._render_summary_table()
+    assert rendered.row_count == 2
+    assert "Step 1:" in card._render_flow_text()
     assert callable(render_session_messages) and VerticalScroll is not None
 
 

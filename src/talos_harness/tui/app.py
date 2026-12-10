@@ -36,6 +36,7 @@ from talos_harness.tui.widgets import (
     TelemetryCard,
     ThinkingLoader,
     ToolCard,
+    ToolGroup,
 )
 
 _log = get_logger("tui.app")
@@ -50,7 +51,8 @@ class ActiveSession:
     turn_checkpoints: list[dict[str, Any]] = field(default_factory=list)
     turn_telemetry: list[dict[str, Any]] = field(default_factory=list)
     in_chat: bool = False
-    tool_cards: dict[str, ToolCard] = field(default_factory=dict)
+    tool_cards: dict[str, tuple[ToolCard, ToolGroup | None]] = field(default_factory=dict)
+    active_tool_group: ToolGroup | None = None
     md_stream: Any = None
     is_busy: bool = False
     cancel_event: threading.Event | None = None
@@ -436,10 +438,10 @@ class TalosApp(TalosActionsMixin, App):
         sess = self.sessions.get(sid) if sid else None
         if sess is None:
             return
+        sess.active_tool_group = None
         scroll = self._active_scroll(sid)
         for ind in scroll.query("#thinking-indicator"):
             ind.remove()
-        await scroll.mount(Static(f"[dim]Talos · {sess.agent.config.model}[/dim]", classes="assistant-header"))
         md = Markdown("", classes="assistant-msg")
         await scroll.mount(md)
         sess.md_stream = Markdown.get_stream(md)
@@ -506,11 +508,16 @@ class TalosApp(TalosActionsMixin, App):
             if name == "write_todos":
                 return
             title = format_tool_title(name, data.get("arguments", {}))
-            card = ToolCard(title=f"⏳ {title}")
+            card = ToolCard(title=f"· {title}")
+            if sess.active_tool_group is None:
+                sess.active_tool_group = ToolGroup()
+                self._append_to_chat(sess.active_tool_group, session_id=sid)
+            group = sess.active_tool_group
+            group.add_tool(card, pending=True)
+            scroll.scroll_end(animate=False)
             tc_id = data.get("id")
             if tc_id:
-                sess.tool_cards[tc_id] = card
-            self._append_to_chat(card, session_id=sid)
+                sess.tool_cards[tc_id] = (card, group)
         elif event_type == "tool_result":
             name = data.get("name", "")
             if name == "write_todos":
@@ -521,13 +528,22 @@ class TalosApp(TalosActionsMixin, App):
             tc_id = data.get("id", "")
             dur_ms = data.get("duration_ms")
             dur_suffix = f" [{dur_ms}ms]" if dur_ms is not None else ""
-            card = sess.tool_cards.pop(tc_id, None) if tc_id else None
-            if card is not None:
+            pair = sess.tool_cards.pop(tc_id, None) if tc_id else None
+            if pair is not None:
+                card, group = pair
                 card.set_output(output)
-                if card.title.startswith("⏳ "):
-                    card.title = "✓ " + card.title[2:] + dur_suffix
+                if card.title.startswith("· "):
+                    card.title = "◇ " + card.title[2:] + dur_suffix
+                if group is not None:
+                    group.mark_tool_done()
             else:
-                self._append_to_chat(ToolCard(title=f"✓ {name}{dur_suffix}", output=output), session_id=sid)
+                if sess.active_tool_group is None:
+                    sess.active_tool_group = ToolGroup()
+                    self._append_to_chat(sess.active_tool_group, session_id=sid)
+                sess.active_tool_group.add_tool(
+                    ToolCard(title=f"◇ {name}{dur_suffix}", output=output),
+                    pending=False,
+                )
         elif event_type == "todos_updated":
             items = data.get("items", [])
             done = sum(1 for t in items if t.status == "done")
@@ -542,11 +558,13 @@ class TalosApp(TalosActionsMixin, App):
         elif event_type == "usage":
             pass
         elif event_type == "assistant":
+            sess.active_tool_group = None
             if data.get("streamed") is True:
                 return
             content = data.get("content", "")
             self._append_to_chat(AssistantMessage(content, sess.agent.config.model), session_id=sid)
         elif event_type == "compacted":
+            sess.active_tool_group = None
             before = data.get("before", 0)
             after = data.get("after", 0)
             self._append_note(f"Context compacted ({before} -> {after} messages)", session_id=sid)
@@ -558,10 +576,12 @@ class TalosApp(TalosActionsMixin, App):
         elif event_type == "subagent_done":
             self._append_note("  ↳ [sub-agent] finished", session_id=sid)
         elif event_type == "turn_telemetry":
+            sess.active_tool_group = None
             tel = data["telemetry"]
             entry = asdict(tel)
             entry["turn_idx"] = sum(1 for m in sess.messages[1:] if m.get("role") == "user")
             sess.turn_telemetry.append(entry)
+            scroll.mount(Static(f"[dim]{sess.agent.config.model}[/dim]", classes="assistant-footer"))
             scroll.mount(TelemetryCard(data, classes="telemetry-card"))
             scroll.scroll_end(animate=False)
         elif event_type == "retry":

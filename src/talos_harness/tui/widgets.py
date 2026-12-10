@@ -398,20 +398,27 @@ class UserMessage(Static):
 
 
 class AssistantMessage(Vertical):
-    def __init__(self, content: str, model: str, **kwargs: Any) -> None:
+    def __init__(self, content: str, model: str = "", **kwargs: Any) -> None:
         super().__init__(classes="assistant-msg", **kwargs)
         self.content = content
         self.model = model
 
     def compose(self):
-        yield Static(f"[dim]Talos · {self.model}[/dim]", classes="assistant-header")
         yield Markdown(self.content)
 
 
 class ToolCard(Collapsible):
     def __init__(self, title: str, output: str = "", **kwargs: Any) -> None:
         self._body = Static(self._render_output(output))
-        super().__init__(self._body, title=title, collapsed=True, classes="tool-card", **kwargs)
+        super().__init__(
+            self._body,
+            title=title,
+            collapsed=True,
+            collapsed_symbol="›",
+            expanded_symbol="⌄",
+            classes="tool-card",
+            **kwargs,
+        )
 
     @staticmethod
     def _render_output(output: str) -> Text:
@@ -421,13 +428,13 @@ class ToolCard(Collapsible):
             if i > 0:
                 txt.append("\n")
             if ln.startswith("+") and not ln.startswith("+++"):
-                txt.append(ln, style="green")
+                txt.append(ln, style="#6ee7b7")
             elif ln.startswith("-") and not ln.startswith("---"):
-                txt.append(ln, style="red")
+                txt.append(ln, style="#fca5a5")
             elif ln.startswith("@@"):
-                txt.append(ln, style="cyan dim")
+                txt.append(ln, style="#71717a")
             else:
-                txt.append(ln)
+                txt.append(ln, style="#a1a1aa")
         return txt
 
     def set_output(self, output: str) -> None:
@@ -435,13 +442,58 @@ class ToolCard(Collapsible):
         self.add_class("done")
 
 
-class TelemetryCard(Static):
+class ToolGroup(Collapsible):
+    """Quiet, collapsible summary of a burst of tool calls."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self._list = Vertical(classes="tool-group-list")
+        self._count = 0
+        self._pending = 0
+        self._queued: list[ToolCard] = []
+        super().__init__(
+            self._list,
+            title="0 tools",
+            collapsed=True,
+            collapsed_symbol="+",
+            expanded_symbol="-",
+            classes="tool-group",
+            **kwargs,
+        )
+
+    def on_mount(self) -> None:
+        if self._queued:
+            for card in self._queued:
+                self._list.mount(card)
+            self._queued.clear()
+
+    def _refresh_title(self) -> None:
+        noun = "tool" if self._count == 1 else "tools"
+        suffix = " · running..." if self._pending > 0 else ""
+        self.title = f"{self._count} {noun}{suffix}"
+
+    def add_tool(self, card: ToolCard, pending: bool = True) -> None:
+        self._count += 1
+        if pending:
+            self._pending += 1
+        if self._list.is_mounted:
+            self._list.mount(card)
+        else:
+            self._queued.append(card)
+        self._refresh_title()
+
+    def mark_tool_done(self) -> None:
+        if self._pending > 0:
+            self._pending -= 1
+        self._refresh_title()
+
+
+class TelemetryCard(Vertical):
     def __init__(self, data: dict[str, Any], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.tel = data["telemetry"]
         self.border_title = "EXECUTION METRICS"
 
-    def render(self) -> Table:
+    def _render_summary_table(self) -> Table:
         t = Table(box=None, padding=(0, 1), show_header=False)
         t.add_column("Key", style="dim")
         t.add_column("Val", style="bold")
@@ -456,7 +508,9 @@ class TelemetryCard(Static):
             "LLM Wait:", f"{self.tel.llm_time_s}s ({self.tel.total_llm_calls} calls)",
             "Tool Exec:", f"{self.tel.tool_time_s}s ({self.tel.total_tool_calls} calls)",
         )
+        return t
 
+    def _render_flow_text(self) -> str:
         breakdown = []
         for s in self.tel.steps:
             tools_summary = ", ".join(f"{tool.name} ({tool.duration_ms}ms)" for tool in s.tools)
@@ -465,9 +519,20 @@ class TelemetryCard(Static):
             breakdown.append(
                 f"Step {s.step_idx}: LLM {s.llm_total_s}s (TTFT {s.llm_ttft_s}s) -> {tools_summary}"
             )
+        return "\n".join(breakdown) or "No steps recorded."
 
-        t.add_row("Flow:", "\n".join(breakdown), "", "")
-        return t
+    def compose(self):
+        yield Static(self._render_summary_table(), classes="telemetry-summary")
+        step_count = len(self.tel.steps)
+        noun = "step" if step_count == 1 else "steps"
+        yield Collapsible(
+            Static(self._render_flow_text(), classes="telemetry-flow-body"),
+            title=f"Flow ({step_count} {noun})",
+            collapsed=True,
+            collapsed_symbol="+",
+            expanded_symbol="-",
+            classes="telemetry-flow",
+        )
 
 
 class ThinkingLoader(Static):

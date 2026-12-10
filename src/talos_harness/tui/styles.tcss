@@ -215,26 +215,73 @@ Screen.in-chat #landing-spacer {
     height: 1;
 }
 
+.assistant-footer {
+    color: #71717a;
+    height: 1;
+    margin: 0 0 1 0;
+}
+
 .assistant-msg {
     margin: 0 0 1 0;
     padding: 0;
     height: auto;
 }
 
+.tool-group {
+    background: #0b0b0c;
+    border: none;
+    margin: 0 0 1 0;
+    padding: 0;
+    height: auto;
+}
+
+.tool-group > CollapsibleTitle {
+    color: #71717a;
+    padding: 0;
+}
+
+.tool-group > CollapsibleTitle:hover {
+    color: #d4d4d8;
+    background: #141417;
+}
+
+.tool-group > Contents {
+    border-left: solid #27272a;
+    padding: 0 0 0 2;
+    margin: 0 0 0 1;
+}
+
+.tool-group-list {
+    height: auto;
+}
+
 .tool-card {
     background: #0b0b0c;
-    border: round #3f3f46;
-    margin: 0 0 1 0;
-    padding: 0 1;
+    border: none;
+    margin: 0;
+    padding: 0;
+    height: auto;
 }
 
 .tool-card.done {
-    border: round #22c55e;
+    border: none;
+}
+
+.tool-card > CollapsibleTitle {
+    color: #a1a1aa;
+    padding: 0;
+}
+
+.tool-card > CollapsibleTitle:hover {
+    color: #e4e4e7;
+    background: #141417;
 }
 
 .tool-card > Contents {
+    border-left: solid #27272a;
     padding: 0 1 0 2;
-    color: #a1a1aa;
+    margin: 0 0 0 1;
+    color: #71717a;
 }
 
 .todo-card {
@@ -257,6 +304,41 @@ Screen.in-chat #landing-spacer {
     padding: 0 1;
     margin: 0 0 1 0;
     color: #a1a1aa;
+    height: auto;
+}
+
+.telemetry-summary {
+    height: auto;
+}
+
+.telemetry-flow {
+    background: #0b0b0c;
+    border: none;
+    padding: 0;
+    margin: 0;
+    height: auto;
+}
+
+.telemetry-flow > CollapsibleTitle {
+    color: #71717a;
+    padding: 0 1;
+}
+
+.telemetry-flow > CollapsibleTitle:hover {
+    color: #d4d4d8;
+    background: #141417;
+}
+
+.telemetry-flow > Contents {
+    border-left: solid #27272a;
+    padding: 0 1 0 2;
+    margin: 0 0 0 1;
+    color: #a1a1aa;
+}
+
+.telemetry-flow-body {
+    color: #a1a1aa;
+    height: auto;
 }
 
 #thinking-indicator {

@@ -3,8 +3,15 @@ from types import SimpleNamespace
 from typing import Any
 
 from textual.containers import VerticalScroll
+from textual.widgets import Static
 
-from talos_harness.tui.widgets import AssistantMessage, TelemetryCard, ToolCard, UserMessage
+from talos_harness.tui.widgets import (
+    AssistantMessage,
+    TelemetryCard,
+    ToolCard,
+    ToolGroup,
+    UserMessage,
+)
 
 
 def format_tool_title(name: str, args: dict[str, Any]) -> str:
@@ -86,18 +93,24 @@ def render_session_messages(
 ) -> None:
     scroll.remove_children()
     tool_cards_by_id: dict[str, ToolCard] = {}
+    active_group: ToolGroup | None = None
     tel_by_turn: dict[int, dict[str, Any]] = {}
     for entry in turn_telemetry or []:
         t_idx = entry.get("turn_idx")
         if isinstance(t_idx, int):
             tel_by_turn[t_idx] = entry
     current_turn = 0
+    saw_assistant = False
 
     for msg in messages[1:]:
         role = msg.get("role")
         content = msg.get("content") or ""
         if role == "user" and content:
+            active_group = None
             if isinstance(content, str):
+                if saw_assistant and model_label:
+                    scroll.mount(Static(f"[dim]{model_label}[/dim]", classes="assistant-footer"))
+                    saw_assistant = False
                 if current_turn in tel_by_turn:
                     scroll.mount(TelemetryCard({"telemetry": _telemetry_ns(tel_by_turn.pop(current_turn))}, classes="telemetry-card"))
                 current_turn += 1
@@ -113,7 +126,9 @@ def render_session_messages(
                 if rendered:
                     scroll.mount(UserMessage(rendered))
         elif role == "assistant":
+            saw_assistant = True
             if content:
+                active_group = None
                 scroll.mount(AssistantMessage(str(content), model_label))
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function") or {}
@@ -125,11 +140,14 @@ def render_session_messages(
                 except json.JSONDecodeError:
                     args = {}
                 title = format_tool_title(name, args)
-                card = ToolCard(title=f"✓ {title}")
+                card = ToolCard(title=f"◇ {title}")
                 tc_id = tc.get("id")
                 if tc_id:
                     tool_cards_by_id[tc_id] = card
-                scroll.mount(card)
+                if active_group is None:
+                    active_group = ToolGroup()
+                    scroll.mount(active_group)
+                active_group.add_tool(card, pending=False)
         elif role == "tool":
             output = str(content)
             if len(output) > 2000:
@@ -139,7 +157,12 @@ def render_session_messages(
             if card is not None:
                 card.set_output(output)
             else:
-                scroll.mount(ToolCard(title="✓ tool", output=output))
+                if active_group is None:
+                    active_group = ToolGroup()
+                    scroll.mount(active_group)
+                active_group.add_tool(ToolCard(title="◇ tool", output=output), pending=False)
+    if saw_assistant and model_label:
+        scroll.mount(Static(f"[dim]{model_label}[/dim]", classes="assistant-footer"))
     if current_turn in tel_by_turn:
         scroll.mount(TelemetryCard({"telemetry": _telemetry_ns(tel_by_turn.pop(current_turn))}, classes="telemetry-card"))
     scroll.scroll_end(animate=False)

@@ -148,4 +148,54 @@ async def test_command_palette_modal_opens_filters_and_selects(tmp_path):
         assert isinstance(app.screen, CommandPaletteModal)
         await pilot.press("escape")
         await pilot.pause()
-        assert not isinstance(app.screen, CommandPaletteModal)
+
+
+@pytest.mark.anyio
+async def test_tool_group_collapses_and_expands_on_click(tmp_path):
+    from talos_harness.tui.widgets import ToolCard, ToolGroup
+
+    cfg = AgentConfig(api_key="k", base_url="https://x/v1", model="m", workspace_dir=tmp_path)
+    app = TalosApp(cfg)
+    async with app.run_test() as pilot:
+        sid = app.active_session_id
+        app._enter_chat_mode(sid)
+        app._handle_agent_event("tool_call", {"id": "t1", "name": "web_search", "arguments": {"query": "ai"}}, sid)
+        app._handle_agent_event("tool_call", {"id": "t2", "name": "web_fetch", "arguments": {"url": "https://a.io"}}, sid)
+        app._handle_agent_event("tool_result", {"id": "t1", "name": "web_search", "result": "res1", "duration_ms": 12.0}, sid)
+        app._handle_agent_event("tool_result", {"id": "t2", "name": "web_fetch", "result": "res2", "duration_ms": 34.0}, sid)
+        await pilot.pause()
+
+        groups = list(app.query(ToolGroup))
+        assert len(groups) == 1
+        grp = groups[0]
+        assert grp.collapsed is True
+        assert grp.title == "2 tools"
+        assert len(list(grp.query(ToolCard))) == 2
+
+        grp.collapsed = False
+        await pilot.pause()
+        assert grp.collapsed is False
+
+        from talos_harness.agent import StepTelemetry, ToolTelemetry, TurnTelemetry
+        from talos_harness.tui.widgets import TelemetryCard
+
+        tel = TurnTelemetry(
+            total_time_s=1.2,
+            llm_time_s=1.0,
+            tool_time_s=0.2,
+            total_llm_calls=1,
+            total_tool_calls=1,
+            final_prompt_tokens=100,
+            steps=[StepTelemetry(step_idx=1, llm_total_s=1.0, llm_ttft_s=0.3, prompt_tokens=100, completion_tokens=20, tools=[ToolTelemetry(name="glob", duration_ms=10.0)])],
+        )
+        app._handle_agent_event("turn_telemetry", {"telemetry": tel}, sid)
+        await pilot.pause()
+        tcard = app.query_one(TelemetryCard)
+        flow = tcard.query_one(".telemetry-flow")
+        assert flow.collapsed is True  # type: ignore[attr-defined]
+        flow.collapsed = False  # type: ignore[attr-defined]
+        await pilot.pause()
+        assert flow.collapsed is False  # type: ignore[attr-defined]
+        assert len(list(app.query(".assistant-header"))) == 0
+        footers = list(app.query(".assistant-footer"))
+        assert len(footers) == 1

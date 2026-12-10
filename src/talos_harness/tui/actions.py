@@ -222,6 +222,7 @@ class TalosActionsMixin:
 
                 if cmd_name in ("/new", "/clear"):
                     sess.tool_cards.clear()
+                    sess.active_tool_group = None
                     sess.turn_telemetry.clear()
                     sess.title = "New Session"
                     if result.session_id:
@@ -257,6 +258,7 @@ class TalosActionsMixin:
                 return
 
         self._enter_chat_mode(sess.id)
+        sess.active_tool_group = None
         self._append_to_chat(UserMessage(text), session_id=sess.id)
         sess.messages.append({"role": "user", "content": text})
         self._run_agent_turn(sess)
