@@ -256,6 +256,9 @@ class PromptInput(TextArea):
             self.text = text
             super().__init__()
 
+    class ToggleModeRequested(Message):
+        pass
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(
             soft_wrap=True,
@@ -355,6 +358,12 @@ class PromptInput(TextArea):
                     event.stop()
                     return
 
+        if event.key in ("tab", "shift+tab"):
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.ToggleModeRequested())
+            return
+
         if event.key in ("shift+enter", "alt+enter", "ctrl+j"):
             self.insert("\n")
             event.prevent_default()
@@ -373,30 +382,46 @@ class PromptInput(TextArea):
 
 
 class PromptCard(Vertical):
-    def __init__(self, model: str, variant: str = "", **kwargs: Any) -> None:
+    def __init__(self, model: str, variant: str = "", mode: str = "build", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.model = model
         self.variant = variant
+        self.mode = mode if mode in ("build", "plan") else "build"
         self.border_title = "INPUT"
+        if self.mode == "plan":
+            self.add_class("-plan")
 
     @staticmethod
-    def format_footer(model: str, variant: str = "") -> str:
-        base = f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{model}[/bold #e4e4e7] [dim]talos[/dim]"
+    def format_footer(model: str, variant: str = "", mode: str = "build") -> str:
+        mode_tag = (
+            "[bold #a78bfa]Plan[/bold #a78bfa]"
+            if mode == "plan"
+            else "[bold #5b8af5]Build[/bold #5b8af5]"
+        )
+        base = f"{mode_tag} · [bold #e4e4e7]{model}[/bold #e4e4e7] [dim]talos[/dim]"
         if variant:
             return f"{base} · [bold #e5a553]{variant}[/bold #e5a553]"
         return base
 
-    def set_model(self, model: str, variant: str = "") -> None:
+    def set_model(self, model: str, variant: str = "", mode: str | None = None) -> None:
         self.model = model
         self.variant = variant
-        self.query_one("#prompt-footer", Static).update(self.format_footer(model, variant))
+        if mode in ("build", "plan"):
+            self.mode = mode
+        if self.mode == "plan":
+            self.add_class("-plan")
+        else:
+            self.remove_class("-plan")
+        self.query_one("#prompt-footer", Static).update(
+            self.format_footer(self.model, self.variant, self.mode)
+        )
 
     def compose(self):
         with Horizontal(id="prompt-input-row"):
             yield Static("> ", id="prompt-caret")
             yield PromptInput(id="prompt-input")
         yield Rule(line_style="solid", id="prompt-divider")
-        yield Static(self.format_footer(self.model, self.variant), id="prompt-footer")
+        yield Static(self.format_footer(self.model, self.variant, self.mode), id="prompt-footer")
 
 
 class MessageClicked(Message):

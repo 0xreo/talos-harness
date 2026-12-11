@@ -19,6 +19,7 @@ from talos_harness.tui.modals import (
     ConnectKeyModal,
     MessageActionsModal,
     ModelSelectModal,
+    PlanApprovalModal,
     ProviderSelectModal,
     SessionsModal,
     VariantSelectModal,
@@ -71,6 +72,7 @@ class TalosActionsMixin:
             messages: list[dict[str, Any]] | None = None,
             turn_checkpoints: list[dict[str, Any]] | None = None,
             turn_telemetry: list[dict[str, Any]] | None = None,
+            mode: str | None = None,
         ) -> str: ...
         def _active_session(self) -> ActiveSession: ...
         def _active_scroll(self, session_id: str | None = None) -> Any: ...
@@ -129,6 +131,24 @@ class TalosActionsMixin:
 
     def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         self._handle_user_submission(event.text)
+
+    def on_prompt_input_toggle_mode_requested(self, event: PromptInput.ToggleModeRequested) -> None:
+        self.action_toggle_mode()
+
+    def action_toggle_mode(self) -> None:
+        if not self.active_session_id or self.active_session_id not in self.sessions:
+            return
+        sess = self.sessions[self.active_session_id]
+        if sess.is_busy:
+            self.notify("Cannot switch mode while turn is running.", severity="warning")
+            return
+        next_mode = "plan" if sess.agent.config.mode == "build" else "build"
+        sess.agent.set_mode(next_mode)
+        self.query_one(PromptCard).set_model(
+            sess.agent.config.model,
+            sess.agent.config.thinking_variant,
+            next_mode,
+        )
 
     def on_message_clicked(self, event: MessageClicked) -> None:
         sess = self._active_session()
@@ -228,12 +248,14 @@ class TalosActionsMixin:
                 forked_msgs,
                 sess.agent.config.model,
                 checkpoints=forked_ckpts,
+                mode=sess.agent.config.mode,
             )
             self.create_session_tab(
                 session_id=fork_id,
                 title=fork_title,
                 messages=forked_msgs,
                 turn_checkpoints=forked_ckpts,
+                mode=sess.agent.config.mode,
             )
             self._render_loaded_session(session_id=fork_id, model=sess.agent.config.model)
             self.notify(f"Forked session {fork_id}")
@@ -339,6 +361,9 @@ class TalosActionsMixin:
                     if words:
                         title = " ".join(words[:3]).capitalize()
             sess.title = title
+            saved_mode = str(data.get("mode") or "build")
+            if saved_mode in ("build", "plan"):
+                sess.agent.set_mode(saved_mode)
             self._rekey_session(sess, sid, new_title=title)
             self._render_loaded_session(
                 session_id=sess.id,
@@ -394,6 +419,11 @@ class TalosActionsMixin:
         if sess.is_busy:
             self.notify("Current tab is busy. Press Esc to interrupt or switch tabs.", severity="warning")
             return
+
+        stripped = text.strip()
+        if stripped.startswith("/plan ") and len(stripped) > 6:
+            sess.agent.set_mode("plan")
+            text = stripped[6:].strip()
 
         if text.strip() == "/compact":
             self._enter_chat_mode(sess.id)
@@ -534,4 +564,30 @@ class TalosActionsMixin:
                     except Exception as e:
                         _log.debug("Dismissing cancelled approval modal: %s", e)
                 return "no"
+        return result[0]
+
+    def _plan_approval_bridge(self, title: str, plan: str, plan_path: Path) -> tuple[str, str]:
+        if threading.get_ident() == self._thread_id or self._closing:
+            return ("keep_planning", "")
+        done = threading.Event()
+        result: list[tuple[str, str]] = [("keep_planning", "")]
+
+        def _on_dismiss(choice: tuple[str, str] | None) -> None:
+            if choice is not None:
+                result[0] = choice
+            done.set()
+
+        modal = PlanApprovalModal(title, plan, plan_path)
+        self.call_from_thread(self.push_screen, modal, _on_dismiss)
+        while not done.wait(timeout=0.2):
+            if self._closing or any(
+                s.cancel_event is not None and s.cancel_event.is_set()
+                for s in self.sessions.values()
+            ):
+                if not self._closing:
+                    try:
+                        self.call_from_thread(modal.dismiss, ("keep_planning", ""))
+                    except Exception as e:
+                        _log.debug("Dismissing cancelled plan modal: %s", e)
+                return ("keep_planning", "")
         return result[0]

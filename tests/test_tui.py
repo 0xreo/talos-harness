@@ -428,3 +428,74 @@ async def test_sessions_modal_search_rename_delete_and_toggle(tmp_path, monkeypa
         assert modal._confirm_delete_id is None
         assert not (ws_a / ".talos" / "sessions" / f"{target_id}.json").is_file()
         assert opt_list.option_count >= 1
+
+
+@pytest.mark.anyio
+async def test_tui_build_plan_mode_switching_and_modal(tmp_path) -> None:
+    from talos_harness.tui.modals import PlanApprovalModal
+    from talos_harness.tui.widgets import PromptCard, PromptInput, SlashPopup
+
+    cfg = AgentConfig(
+        api_key="test",
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o",
+        provider="openai",
+        workspace_dir=tmp_path,
+    )
+    app = TalosApp(cfg)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        card = app.query_one(PromptCard)
+        inp = app.query_one("#prompt-input", PromptInput)
+        assert app._active_session().agent.config.mode == "build"
+        assert card.mode == "build"
+        assert not card.has_class("-plan")
+
+        # Tab when popups are closed toggles build -> plan
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._active_session().agent.config.mode == "plan"
+        assert card.mode == "plan"
+        assert card.has_class("-plan")
+
+        # Tab when SlashPopup is visible completes slash command instead of toggling mode
+        inp.text = "/he"
+        app.query_one("#slash-popup", SlashPopup).filter_commands("/he")
+        await pilot.pause()
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app._active_session().agent.config.mode == "plan"
+        assert inp.text.startswith("/help")
+        inp.text = ""
+        await pilot.pause()
+
+        # Per-tab isolation: open tab 2 (starts in build), switch back to tab 1 (plan)
+        s1 = app.active_session_id
+        s2 = app.create_session_tab()
+        await pilot.pause()
+        assert app.sessions[s2].agent.config.mode == "build"
+        assert card.mode == "build"
+
+        assert s1 is not None
+        app.switch_to_session(s1)
+        await pilot.pause()
+        assert card.mode == "plan"
+        assert card.has_class("-plan")
+
+        # Shift+Tab toggles plan -> build
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert app.sessions[s1].agent.config.mode == "build"
+        assert card.mode == "build"
+
+        # PlanApprovalModal approve & keep-planning
+        results: list[tuple[str, str]] = []
+        app.push_screen(
+            PlanApprovalModal("Test Plan", "1. Step one", tmp_path / "p.md"),
+            lambda r: results.append(r) if r else None,
+        )
+        await pilot.pause()
+        assert isinstance(app.screen, PlanApprovalModal)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert results == [("approve_build", "")]

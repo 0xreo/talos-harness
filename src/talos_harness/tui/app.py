@@ -69,6 +69,7 @@ class TalosApp(TalosActionsMixin, App):
         Binding("ctrl+p", "open_commands", "Commands", priority=True),
         Binding("ctrl+l", "run_slash('/clear')", "Clear chat"),
         Binding("ctrl+m", "select_model", "Select model", priority=True),
+        Binding("shift+tab", "toggle_mode", "Toggle Mode"),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         ("escape", "interrupt_turn", "Interrupt"),
         ("alt+1", "switch_tab(0)", "Tab 1"),
@@ -125,6 +126,7 @@ class TalosApp(TalosActionsMixin, App):
                 yield PromptCard(
                     self.config.model,
                     variant=self.config.thinking_variant,
+                    mode=self.config.mode,
                     id="prompt-card",
                 )
 
@@ -161,6 +163,7 @@ class TalosApp(TalosActionsMixin, App):
                     messages=msgs,
                     turn_checkpoints=data.get("checkpoints", []),
                     turn_telemetry=data.get("turn_telemetry", []),
+                    mode=str(data.get("mode") or self.config.mode),
                 )
                 self._render_loaded_session(
                     session_id=data["id"],
@@ -184,12 +187,17 @@ class TalosApp(TalosActionsMixin, App):
         messages: list[dict[str, Any]] | None = None,
         turn_checkpoints: list[dict[str, Any]] | None = None,
         turn_telemetry: list[dict[str, Any]] | None = None,
+        mode: str | None = None,
     ) -> str:
         s_id = session_id or new_session_id()
         tab_cfg = dc_replace(self.config, default_headers=dict(self.config.default_headers))
+        if mode in ("build", "plan"):
+            tab_cfg.mode = mode
         sess_agent = Agent(
             tab_cfg,
             approval_handler=self._approval_bridge,
+            plan_approval_handler=self._plan_approval_bridge,
+            session_id=s_id,
         )
         sess = ActiveSession(
             id=s_id,
@@ -220,6 +228,7 @@ class TalosApp(TalosActionsMixin, App):
                 return
             self.sessions.pop(old_id, None)
             sess.id = new_id
+            sess.agent.session_id = new_id
             self.sessions[new_id] = sess
             if self.active_session_id == old_id:
                 self.active_session_id = new_id
@@ -258,6 +267,11 @@ class TalosApp(TalosActionsMixin, App):
             self.screen.add_class("in-chat")
         else:
             self.screen.remove_class("in-chat")
+        self.query_one(PromptCard).set_model(
+            sess.agent.config.model,
+            sess.agent.config.thinking_variant,
+            sess.agent.config.mode,
+        )
 
     def on_tab_item_selected(self, event: TabItem.Selected) -> None:
         self.switch_to_session(event.session_id)
@@ -293,6 +307,7 @@ class TalosApp(TalosActionsMixin, App):
                     curr.agent.config.model,
                     checkpoints=curr.turn_checkpoints,
                     turn_telemetry=curr.turn_telemetry,
+                    mode=curr.agent.config.mode,
                 )
 
         self.query_one(SessionTabBar).remove_tab(session_id)
@@ -386,6 +401,7 @@ class TalosApp(TalosActionsMixin, App):
                 sess.agent.config.model,
                 checkpoints=sess.turn_checkpoints,
                 turn_telemetry=sess.turn_telemetry,
+                mode=sess.agent.config.mode,
             )
             self.call_from_thread(self._maybe_autotitle, sess)
         except Exception as e:
@@ -592,6 +608,13 @@ class TalosApp(TalosActionsMixin, App):
                 f"[dim]Retrying ({data.get('reason', '')}, attempt {data.get('attempt', 1)}) in {data.get('delay_s', 0)}s...[/dim]",
                 session_id=sid,
             )
+        elif event_type == "mode_changed":
+            if sid == self.active_session_id:
+                self.query_one(PromptCard).set_model(
+                    sess.agent.config.model,
+                    sess.agent.config.thinking_variant,
+                    str(data.get("mode") or sess.agent.config.mode),
+                )
         elif event_type == "error":
             self._append_note(f"[red]Error: {data.get('error', '')}[/red]", session_id=sid)
 

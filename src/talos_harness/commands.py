@@ -18,6 +18,9 @@ COMMANDS: dict[str, str] = {
     "/compact": "Summarize older history to free context",
     "/models": "Switch model",
     "/thinking": "Switch model variant",
+    "/plan": "Switch to Plan mode (read-only)",
+    "/build": "Switch to Build mode (full access)",
+    "/mode": "Show or toggle Build / Plan mode",
     "/connect": "Connect a provider API key",
     "/help": "Show available commands",
     "/exit": "Quit",
@@ -49,6 +52,38 @@ def handle_command(
         return CommandResult(handled=False, messages=messages, session_id=session_id)
 
     cmd, *args = stripped.split()
+
+    if cmd == "/build":
+        agent.set_mode("build")
+        return CommandResult(
+            handled=True,
+            output="Switched to Build mode.",
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/plan":
+        agent.set_mode("plan")
+        return CommandResult(
+            handled=True,
+            output="Switched to Plan mode (read-only).",
+            messages=messages,
+            session_id=session_id,
+        )
+
+    if cmd == "/mode":
+        if args and args[0].lower() in ("build", "plan"):
+            target = args[0].lower()
+        else:
+            target = "plan" if agent.config.mode == "build" else "build"
+        agent.set_mode(target)
+        label = "Plan mode (read-only)" if target == "plan" else "Build mode"
+        return CommandResult(
+            handled=True,
+            output=f"Switched to {label}.",
+            messages=messages,
+            session_id=session_id,
+        )
 
     if cmd == "/help":
         help_text = "\n".join(f"{c:<12} {desc}" for c, desc in COMMANDS.items())

@@ -7,14 +7,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from talos_harness.auth import CredentialPool, get_credential, save_last_model
+from talos_harness.auth import CredentialPool, _atomic_write_text, get_credential, save_last_model
 from talos_harness.compact import compact_messages
 from talos_harness.config import AgentConfig
 from talos_harness.context import ContextManager, load_project_instructions
 from talos_harness.history import ToolOutputSpiller, strip_old_tool_outputs, sweep_expired_spills
 from talos_harness.llm import CancelledError, ContextOverflowError, call_llm_stream, create_client
 from talos_harness.mcp_client import McpManager
-from talos_harness.permissions import PermissionManager, execute_tool_with_policy
+from talos_harness.permissions import EDIT_TOOLS, PermissionManager, execute_tool_with_policy
 from talos_harness.providers import PROVIDERS, get_model_variants, lookup_context_window
 from talos_harness.pty_shell import InteractiveShellManager
 from talos_harness.sandbox import (
@@ -78,13 +78,21 @@ class Agent:
         sandbox_enabled: bool = True,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         check_steering: Callable[[], str | None] | None = None,
+        plan_approval_handler: Callable[[str, str, Path], tuple[str, str]] | None = None,
+        session_id: str = "default",
     ) -> None:
         self.config = config
         self.permissions = permissions or PermissionManager(
             confirm_edits=config.confirm_edits,
             workspace_dir=config.workspace_dir,
+            mode=config.mode,
         )
+        if permissions is not None:
+            self.permissions.set_mode(config.mode)
         self.approval_handler = approval_handler
+        self.plan_approval_handler = plan_approval_handler
+        self.session_id = session_id
+        self._just_switched_to_build = False
         self.sandbox_backend = detect_backend() if sandbox_enabled else "disabled"
         self.shell_info = detect_shell(config.shell)
         self.on_event = on_event
@@ -138,6 +146,7 @@ class Agent:
         providers = [
             self.todos.format_for_context,
             self.job_registry.format_completed_for_context,
+            self._mode_context_provider,
             *(extra_context_providers or []),
         ]
         self.context = ContextManager(config.workspace_dir, providers)
@@ -233,7 +242,77 @@ class Agent:
             )
         )
         self.tools[task_tool.name] = task_tool
-        self.tool_schemas = [t.to_openai_schema() for t in self.tools.values()]
+        self.tools["exit_plan_mode"] = Tool(
+            name="exit_plan_mode",
+            description=(
+                "Save the finalized implementation plan and request user approval to switch "
+                "from Plan mode to Build mode."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short plan title."},
+                    "plan": {"type": "string", "description": "Full markdown implementation plan."},
+                },
+                "required": ["title", "plan"],
+            },
+            fn=self._exit_plan_mode,
+        )
+        self.tool_schemas = self._active_tool_schemas()
+
+    def _mode_context_provider(self) -> str | None:
+        if self.config.mode == "plan":
+            return (
+                "ACTIVE MODE: PLAN (READ-ONLY). Explore the codebase, analyze architecture, "
+                "and design a clear step-by-step plan. Do NOT attempt to modify workspace files "
+                "or run mutating shell commands. When your plan is ready for user review and "
+                "execution, call exit_plan_mode(title, plan)."
+            )
+        if self._just_switched_to_build:
+            self._just_switched_to_build = False
+            return (
+                "MODE SWITCHED TO BUILD. Plan mode read-only restrictions are now lifted. "
+                "You may edit files and run commands to implement the approved plan."
+            )
+        return None
+
+    def _exit_plan_mode(self, title: str, plan: str) -> str:
+        plans_dir = self.config.workspace_dir / ".talos" / "plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        safe_sid = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.session_id) or "default"
+        plan_path = plans_dir / f"{safe_sid}.md"
+        _atomic_write_text(plan_path, f"# {title.strip() or 'Implementation Plan'}\n\n{plan.strip()}\n")
+        if self.plan_approval_handler is None:
+            return f"Plan saved to {plan_path}. Awaiting user switch to Build mode."
+        decision, feedback = self.plan_approval_handler(title, plan, plan_path)
+        if decision == "approve_build":
+            self.set_mode("build", confirm_edits=False)
+            return "Plan approved by user. Mode switched to Build. Proceed with implementation."
+        if decision == "approve_confirm":
+            self.set_mode("build", confirm_edits=True)
+            return "Plan approved with manual edit confirmation. Mode switched to Build."
+        note = feedback.strip() or "Stay in Plan mode and refine the plan."
+        return f"User requested revisions in Plan mode: {note}"
+
+    def set_mode(self, mode: str, *, confirm_edits: bool | None = None) -> None:
+        if mode not in ("build", "plan"):
+            raise ValueError(f"Unsupported mode: {mode}")
+        prev = self.config.mode
+        self.config.mode = mode
+        self.permissions.set_mode(mode)
+        if confirm_edits is not None:
+            self.config.confirm_edits = confirm_edits
+            self.permissions.confirm_edits = confirm_edits
+        if prev == "plan" and mode == "build":
+            self._just_switched_to_build = True
+        self.tool_schemas = self._active_tool_schemas()
+        self._emit("mode_changed", {"mode": mode})
+
+    def _active_tool_schemas(self) -> list[dict[str, Any]]:
+        if self.config.mode == "plan":
+            blocked = EDIT_TOOLS | {"shell_start", "shell_input"}
+            return [t.to_openai_schema() for name, t in self.tools.items() if name not in blocked]
+        return [t.to_openai_schema() for name, t in self.tools.items() if name != "exit_plan_mode"]
 
     def refresh_skills(self, messages: list[dict[str, Any]] | None = None) -> None:
         self.skill_manager.reload()
@@ -476,7 +555,7 @@ class Agent:
                 self.client,
                 self.config.model,
                 payload,
-                tools=self.tool_schemas,
+                tools=self._active_tool_schemas(),
                 on_delta=step_runner.handle_delta,
                 cancel_event=cancel_event,
                 on_tool_call_ready=step_runner.on_tool_ready,
@@ -497,7 +576,7 @@ class Agent:
                 self.client,
                 self.config.model,
                 payload,
-                tools=self.tool_schemas,
+                tools=self._active_tool_schemas(),
                 on_delta=step_runner.handle_delta,
                 cancel_event=cancel_event,
                 on_tool_call_ready=step_runner.on_tool_ready,
@@ -602,7 +681,12 @@ class Agent:
                         self._emit("assistant", {"content": final_content, "streamed": streamed_any})
                         break
 
-                    if checkpoints is not None and step_trees is not None and checkpoints.is_safe_workspace():
+                    if (
+                        self.config.mode != "plan"
+                        and checkpoints is not None
+                        and step_trees is not None
+                        and checkpoints.is_safe_workspace()
+                    ):
                         if any(not self._is_parallel_safe(tc) for tc in tool_calls):
                             if sha := checkpoints.snapshot():
                                 step_trees.append(sha)

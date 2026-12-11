@@ -33,6 +33,7 @@ def print_banner(config: AgentConfig, sandbox_backend: str = "windows-job-env-on
     body = (
         f"[bold]talos_harness[/bold]\n"
         f"Model: [cyan]{config.model}[/cyan]\n"
+        f"Mode: [magenta]{config.mode}[/magenta]\n"
         f"Workspace: [dim]{config.workspace_dir}[/dim]\n"
         f"{sandbox_line}"
     )
@@ -164,6 +165,23 @@ def make_approval_handler(stop_spinner):
     return prompt_approval
 
 
+def make_plan_approval_handler(stop_spinner):
+    def prompt_plan_approval(title: str, plan: str, plan_path: Path) -> tuple[str, str]:
+        stop_spinner()
+        console.print(Panel(Markdown(plan), title=f"Plan: {title} ({plan_path.name})", border_style="magenta"))
+        choice = console.input(
+            "[bold magenta]Approve plan? [a]pprove & build / [c]onfirm edits / [k]eep planning: [/bold magenta]"
+        ).strip().lower()
+        if choice == "a":
+            return "approve_build", ""
+        if choice == "c":
+            return "approve_confirm", ""
+        feedback = console.input("[dim]Optional feedback (Enter to keep planning): [/dim]").strip()
+        return "keep_planning", feedback
+
+    return prompt_plan_approval
+
+
 def _print_exit_summary(session_id: str, messages: list[dict[str, Any]]) -> None:
     from talos_harness.tui.widgets import HERO_ART
 
@@ -191,10 +209,18 @@ def main() -> None:
         help="Output format for headless -p mode",
     )
     parser.add_argument("--plain", action="store_true", help="Use plain Rich REPL instead of Textual TUI")
+    parser.add_argument(
+        "--mode",
+        choices=("build", "plan"),
+        default=None,
+        help="Start in build (default) or plan (read-only) mode",
+    )
     args = parser.parse_args()
 
     workspace_dir = args.dir.resolve() if args.dir else None
     config = AgentConfig.from_env(workspace_dir=workspace_dir)
+    if args.mode:
+        config.mode = args.mode
     if args.model:
         config.model = args.model
         from talos_harness.providers import lookup_context_window
@@ -228,7 +254,12 @@ def main() -> None:
         return
 
     on_event, stop_spinner = create_event_handler(console)
-    agent = Agent(config, on_event=on_event, approval_handler=make_approval_handler(stop_spinner))
+    agent = Agent(
+        config,
+        on_event=on_event,
+        approval_handler=make_approval_handler(stop_spinner),
+        plan_approval_handler=make_plan_approval_handler(stop_spinner),
+    )
     print_banner(config, agent.sandbox_backend)
     store = SessionStore(config.workspace_dir / ".talos" / "sessions")
     checkpoints = CheckpointManager(config.workspace_dir)
@@ -260,6 +291,11 @@ def main() -> None:
 
             if not user_input.strip():
                 continue
+
+            if user_input.strip().startswith("/plan ") and len(user_input.strip()) > 6:
+                agent.set_mode("plan")
+                console.print("[dim]Switched to Plan mode (read-only).[/dim]")
+                user_input = user_input.strip()[6:].strip()
 
             result = handle_command(
                 user_input,
@@ -309,11 +345,23 @@ def main() -> None:
                         {"user_idx": turn_user_idx, "tree_sha": step_trees[0], "steps": step_trees}
                     )
                 repair_orphaned_tool_calls(messages)
-                store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
+                store.save(
+                    session_id,
+                    messages,
+                    config.model,
+                    checkpoints=turn_checkpoints,
+                    mode=agent.config.mode,
+                )
             except KeyboardInterrupt:
                 cancel_event.set()
                 repair_orphaned_tool_calls(messages)
-                store.save(session_id, messages, config.model, checkpoints=turn_checkpoints)
+                store.save(
+                    session_id,
+                    messages,
+                    config.model,
+                    checkpoints=turn_checkpoints,
+                    mode=agent.config.mode,
+                )
                 console.print("\n[dim]Interrupted.[/dim]")
             except Exception as e:
                 repair_orphaned_tool_calls(messages)

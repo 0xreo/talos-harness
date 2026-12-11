@@ -158,6 +158,11 @@ Screen.in-chat #landing-spacer {
     height: auto;
 }
 
+#prompt-card.-plan {
+    border: round #a78bfa;
+    border-title-color: #a78bfa;
+}
+
 #prompt-input-row {
     height: auto;
     width: 100%;

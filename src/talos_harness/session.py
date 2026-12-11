@@ -151,6 +151,7 @@ class SessionStore:
         checkpoints: list[dict[str, Any]] | None = None,
         turn_telemetry: list[dict[str, Any]] | None = None,
         title: str | None = None,
+        mode: str | None = None,
     ) -> Path:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         talos_dir = self.sessions_dir.parent
@@ -165,6 +166,7 @@ class SessionStore:
         created_at = now
         existing_telemetry: list[dict[str, Any]] = []
         existing_title = ""
+        existing_mode = "build"
         if path.is_file():
             try:
                 existing = json.loads(path.read_text(encoding="utf-8"))
@@ -173,12 +175,15 @@ class SessionStore:
                     existing_telemetry = existing["turn_telemetry"]
                 if isinstance(existing.get("title"), str):
                     existing_title = existing["title"]
+                if existing.get("mode") in ("build", "plan"):
+                    existing_mode = str(existing["mode"])
             except (json.JSONDecodeError, OSError):
                 pass
 
         data = {
             "id": session_id,
             "title": title if title is not None else existing_title,
+            "mode": mode if mode in ("build", "plan") else existing_mode,
             "created_at": created_at,
             "updated_at": now,
             "model": model,
@@ -211,6 +216,7 @@ class SessionStore:
         data = json.loads(path.read_text(encoding="utf-8"))
         data.setdefault("checkpoints", [])
         data.setdefault("turn_telemetry", [])
+        data.setdefault("mode", "build")
         return data
 
     def _scan_dir(self, sdir: Path, limit: int) -> list[dict[str, Any]]:

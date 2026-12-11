@@ -1,6 +1,6 @@
 [project]
 name = "talos-harness"
-version = "0.3.0"
+version = "0.3.5"
 description = "Lightweight, fast Python agentic coding harness with Textual TUI, multi-provider discovery, and bare-git checkpoints"
 readme = "README.md"
 authors = [

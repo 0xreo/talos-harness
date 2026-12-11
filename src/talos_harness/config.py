@@ -16,6 +16,7 @@ class AgentConfig:
     default_headers: dict[str, str] = field(default_factory=dict)
     confirm_edits: bool = False
     thinking_variant: str = ""
+    mode: str = "build"
 
     @classmethod
     def from_env(cls, workspace_dir: Path | None = None) -> "AgentConfig":
@@ -89,6 +90,8 @@ class AgentConfig:
         shell = os.getenv("TALOS_SHELL", "auto")
         confirm_edits = os.getenv("TALOS_CONFIRM_EDITS", "").strip().lower() in ("1", "true", "yes")
         thinking_variant = os.getenv("TALOS_THINKING_VARIANT", "").strip().lower()
+        raw_mode = os.getenv("TALOS_MODE", "build").strip().lower()
+        mode = raw_mode if raw_mode in ("build", "plan") else "build"
 
         return cls(
             api_key=api_key,
@@ -102,4 +105,5 @@ class AgentConfig:
             default_headers=default_headers,
             confirm_edits=confirm_edits,
             thinking_variant=thinking_variant,
+            mode=mode,
         )

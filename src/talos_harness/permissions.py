@@ -240,15 +240,22 @@ class PermissionManager:
         confirm_edits: bool = False,
         workspace_dir: Path | None = None,
         mcp_manager: Any = None,
+        mode: str = "build",
     ) -> None:
         self.confirm_edits = confirm_edits
         self.workspace_dir = workspace_dir
         self.mcp_manager = mcp_manager
+        self.mode = mode if mode in ("build", "plan") else "build"
         self._ws_scope = str(workspace_dir.resolve()) if workspace_dir is not None else ""
         self.session_allowed: set[str] = set()
         self.persistent_allowed: set[str] = set()
         self.tainted_files: set[str] = set()
         self._load_persistent()
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("build", "plan"):
+            raise ValueError(f"Unsupported mode: {mode}")
+        self.mode = mode
 
     def _scope_key(self, key: str) -> str:
         return f"{self._ws_scope}::{key}" if self._ws_scope else key
@@ -323,7 +330,7 @@ class PermissionManager:
         return tool_name
 
     def check(self, tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
-        if tool_name == "mcp_search":
+        if tool_name in ("mcp_search", "exit_plan_mode"):
             return "allow", ""
         if tool_name in READ_ONLY_TOOLS:
             if tool_name in ("read_file", "glob", "grep"):
@@ -331,6 +338,18 @@ class PermissionManager:
                 if any(s in target_arg for s in SENSITIVE_READ_TARGETS):
                     return "ask", f"Reading sensitive path/pattern '{target_arg}' requires approval."
             return "allow", ""
+
+        if self.mode == "plan":
+            if tool_name in EDIT_TOOLS:
+                return "deny", "Blocked in Plan mode. Switch to Build mode (Tab or /build) to modify files."
+            if tool_name in ("shell_start", "shell_input"):
+                return "deny", "Interactive shells are disabled in Plan mode."
+            if tool_name == "mcp_call":
+                if self.mcp_manager is not None and self.mcp_manager.is_read_only(
+                    str(args.get("server", "")), str(args.get("tool", ""))
+                ):
+                    return "allow", ""
+                return "deny", "Mutating or unverified MCP calls are blocked in Plan mode."
 
         scoped_key = self.approval_key(tool_name, args)
         if tool_name in WEB_TOOLS:
@@ -380,6 +399,14 @@ class PermissionManager:
         for pattern in DENY_PATTERNS:
             if re.search(pattern, command, re.IGNORECASE):
                 return "deny", f"Blocked dangerous command: {command}"
+
+        if self.mode == "plan":
+            if any(tok in command for tok in DANGEROUS_CONSTRUCTS):
+                return "deny", f"Blocked in Plan mode (substitution/multiline): {command}"
+            segments = _split_shell_segments(command)
+            if segments and all(_is_safe_segment(seg) for seg in segments):
+                return "allow", ""
+            return "deny", f"Command '{command}' is not read-only and is blocked in Plan mode."
 
         if self._is_allowed(command):
             return "allow", ""

@@ -6,9 +6,9 @@ from typing import Any
 from textual import events, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, OptionList, Static
+from textual.widgets import Button, Input, Label, Markdown, OptionList, Static
 from textual.widgets.option_list import Option
 
 from talos_harness.auth import is_provider_connected, save_credential
@@ -395,6 +395,9 @@ PALETTE_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("New session", "/new", "/new"),
             ("List sessions", "/sessions", "/sessions"),
+            ("Toggle Build / Plan mode", "shift+tab", "/mode"),
+            ("Switch to Plan mode", "/plan", "/plan"),
+            ("Switch to Build mode", "/build", "/build"),
             ("Compact context", "/compact", "/compact"),
             ("Rewind turn", "/rewind", "/rewind"),
             ("Clear chat", "ctrl+l", "/clear"),
@@ -1066,3 +1069,92 @@ class SessionsModal(ModalScreen[tuple[str, str] | None]):
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)
+
+
+class PlanApprovalModal(ModalScreen[tuple[str, str]]):
+    DEFAULT_CSS = """
+    PlanApprovalModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.72);
+    }
+    #plan-modal-box {
+        width: 84;
+        height: 28;
+        background: #111113;
+        border: solid #a78bfa;
+        padding: 1 2;
+    }
+    #plan-modal-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #plan-modal-title {
+        width: 1fr;
+        text-style: bold;
+        color: #f4f4f5;
+    }
+    #plan-modal-path {
+        width: auto;
+        color: #71717a;
+    }
+    #plan-modal-scroll {
+        height: 1fr;
+        border: solid #27272a;
+        padding: 1 2;
+        margin-bottom: 1;
+    }
+    #plan-modal-feedback {
+        background: #18181b;
+        border: solid #27272a;
+        color: #f4f4f5;
+        margin-bottom: 1;
+    }
+    #plan-modal-buttons {
+        height: auto;
+        align-horizontal: right;
+    }
+    #plan-modal-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [("escape", "keep_planning", "Keep Planning")]
+
+    def __init__(self, title: str, plan: str, plan_path: Path) -> None:
+        super().__init__()
+        self.plan_title = title or "Implementation Plan"
+        self.plan_body = plan
+        self.plan_path = plan_path
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="plan-modal-box"):
+            with Horizontal(id="plan-modal-header"):
+                yield Static(f"Plan Ready: {self.plan_title}", id="plan-modal-title")
+                yield Static(self.plan_path.name, id="plan-modal-path")
+            with VerticalScroll(id="plan-modal-scroll"):
+                yield Markdown(self.plan_body)
+            yield Input(
+                placeholder="Optional revision feedback if keeping Plan mode...",
+                id="plan-modal-feedback",
+            )
+            with Horizontal(id="plan-modal-buttons"):
+                yield Button("Keep Planning", id="plan-keep")
+                yield Button("Approve (Confirm Edits)", id="plan-confirm")
+                yield Button("Approve & Build", id="plan-approve", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#plan-approve", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        feedback = self.query_one("#plan-modal-feedback", Input).value.strip()
+        bid = event.button.id
+        if bid == "plan-approve":
+            self.dismiss(("approve_build", ""))
+        elif bid == "plan-confirm":
+            self.dismiss(("approve_confirm", ""))
+        elif bid == "plan-keep":
+            self.dismiss(("keep_planning", feedback))
+
+    def action_keep_planning(self) -> None:
+        feedback = self.query_one("#plan-modal-feedback", Input).value.strip()
+        self.dismiss(("keep_planning", feedback))
