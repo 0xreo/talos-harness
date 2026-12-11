@@ -1,6 +1,7 @@
 import copy
 import threading
 from dataclasses import replace as dc_replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from textual import work
@@ -11,7 +12,7 @@ from textual.widgets import OptionList, Static, TextArea
 from talos_harness.commands import handle_command
 from talos_harness.logs import get_logger
 from talos_harness.providers import get_model_variants, invalidate_model_cache
-from talos_harness.session import _is_synthetic_image_msg, new_session_id
+from talos_harness.session import SessionStore, _is_synthetic_image_msg, new_session_id
 from talos_harness.tui.modals import (
     ApprovalModal,
     CommandPaletteModal,
@@ -19,6 +20,7 @@ from talos_harness.tui.modals import (
     MessageActionsModal,
     ModelSelectModal,
     ProviderSelectModal,
+    SessionsModal,
     VariantSelectModal,
 )
 from talos_harness.tui.session_view import repair_orphaned_tool_calls
@@ -61,6 +63,7 @@ class TalosActionsMixin:
         def call_from_thread(self, *args: Any, **kwargs: Any) -> Any: ...
         def call_later(self, *args: Any, **kwargs: Any) -> Any: ...
         def copy_to_clipboard(self, text: str) -> None: ...
+        def switch_to_session(self, session_id: str) -> None: ...
         def create_session_tab(
             self,
             session_id: str | None = None,
@@ -301,6 +304,58 @@ class TalosActionsMixin:
 
         self.push_screen(VariantSelectModal(variants, current=cfg.thinking_variant), _on_variant)
 
+    def action_open_sessions(self) -> None:
+        sess = self._active_session()
+
+        def _on_renamed(sid: str, new_title: str) -> None:
+            if sid in self.sessions:
+                self.sessions[sid].title = new_title
+                self.query_one(SessionTabBar).update_title(sid, new_title)
+
+        def _on_selected(choice: tuple[str, str] | None) -> None:
+            if not choice:
+                return
+            sid, sdir = choice
+            if sid in self.sessions:
+                self.switch_to_session(sid)
+                return
+            if sess.is_busy:
+                self.notify("Current tab is busy. Press Esc to interrupt or switch tabs.", severity="warning")
+                return
+            try:
+                data = SessionStore(Path(sdir)).load(sid)
+            except (FileNotFoundError, OSError) as e:
+                self.notify(f"Failed to load session {sid}: {e}", severity="error")
+                return
+            sess.messages = data["messages"]
+            sess.turn_checkpoints = data.get("checkpoints", [])
+            sess.turn_telemetry = data.get("turn_telemetry", [])
+            title = str(data.get("title") or "").strip()
+            if not title:
+                user_msgs = [m for m in sess.messages if m.get("role") == "user"]
+                title = "Resumed"
+                if user_msgs:
+                    words = str(user_msgs[0].get("content", "")).strip().split()
+                    if words:
+                        title = " ".join(words[:3]).capitalize()
+            sess.title = title
+            self._rekey_session(sess, sid, new_title=title)
+            self._render_loaded_session(
+                session_id=sess.id,
+                model=str(data.get("model") or sess.agent.config.model),
+            )
+            self._append_note(f"[dim]Resumed session {sid}.[/dim]", session_id=sess.id)
+
+        self.push_screen(
+            SessionsModal(
+                self.store,
+                self.config.workspace_dir.name,
+                current_session_id=sess.id,
+                on_renamed=_on_renamed,
+            ),
+            _on_selected,
+        )
+
     def action_open_connect_provider(self, reopen_models: bool = False) -> None:
         def _on_provider(provider_id: str | None) -> None:
             if not provider_id:
@@ -328,6 +383,9 @@ class TalosActionsMixin:
         if text.strip() in ("/thinking", "/variant"):
             self.action_select_variant()
             return
+        if text.strip() == "/sessions":
+            self.action_open_sessions()
+            return
         if text.strip() == "/connect":
             self.action_open_connect_provider()
             return
@@ -344,7 +402,7 @@ class TalosActionsMixin:
 
         if text.startswith("/"):
             cmd_name = text.strip().split()[0]
-            if cmd_name in ("/install-skill", "/diff", "/sessions"):
+            if cmd_name in ("/install-skill", "/diff"):
                 self._enter_chat_mode(sess.id)
                 self._run_command_async(sess, text)
                 return

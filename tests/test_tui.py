@@ -15,7 +15,7 @@ async def test_tui_multi_tab_event_isolation(tmp_path):
         model="test-model",
         workspace_dir=tmp_path,
     )
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test():
         tab1_id = app.active_session_id
         assert tab1_id is not None
@@ -73,7 +73,7 @@ async def test_ctrl_a_in_model_selector_opens_provider_selector(tmp_path):
         model="test-model",
         workspace_dir=tmp_path,
     )
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test() as pilot:
         app.action_select_model()
         await pilot.pause()
@@ -96,7 +96,7 @@ async def test_tui_resume_rekeys_session_and_blocks_compact_when_busy(tmp_path):
         "test-model",
     )
     cfg = AgentConfig(api_key="test-key", base_url="https://fake.local/v1", model="test-model", workspace_dir=tmp_path)
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test():
         app._handle_user_submission("/resume old123")
         assert app.active_session_id == "old123"
@@ -114,7 +114,7 @@ async def test_tui_resume_rekeys_session_and_blocks_compact_when_busy(tmp_path):
 async def test_tui_tab_config_isolation_and_multiline_at_file(tmp_path):
     (tmp_path / "alpha.py").write_text("pass", encoding="utf-8")
     cfg = AgentConfig(api_key="k1", base_url="https://x/v1", model="m1", workspace_dir=tmp_path)
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test() as pilot:
         id1 = app.active_session_id
         id2 = app.create_session_tab()
@@ -141,7 +141,7 @@ async def test_command_palette_modal_opens_filters_and_selects(tmp_path):
     from talos_harness.tui.modals import CommandPaletteModal
 
     cfg = AgentConfig(api_key="k", base_url="https://x/v1", model="m", workspace_dir=tmp_path)
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test() as pilot:
         app.action_open_commands()
         await pilot.pause()
@@ -155,7 +155,7 @@ async def test_tool_group_collapses_and_expands_on_click(tmp_path):
     from talos_harness.tui.widgets import ToolCard, ToolGroup
 
     cfg = AgentConfig(api_key="k", base_url="https://x/v1", model="m", workspace_dir=tmp_path)
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test() as pilot:
         sid = app.active_session_id
         app._enter_chat_mode(sid)
@@ -307,7 +307,7 @@ async def test_thinking_modal_flow(tmp_path) -> None:
         provider="openai",
         workspace_dir=tmp_path,
     )
-    app = TalosApp(cfg)
+    app = TalosApp(cfg, resume_id="sess_a1")
     async with app.run_test() as pilot:
         await pilot.pause()
 
@@ -332,3 +332,99 @@ async def test_thinking_modal_flow(tmp_path) -> None:
         assert not isinstance(app.screen, VariantSelectModal)
         assert app._active_session().agent.config.thinking_variant == "high"
         assert app.query_one(PromptCard).variant == "high"
+
+
+@pytest.mark.anyio
+async def test_sessions_modal_search_rename_delete_and_toggle(tmp_path, monkeypatch) -> None:
+    from textual.widgets import Input, OptionList
+
+    import talos_harness.session as session_mod
+    from talos_harness.tui.modals import RenameSessionModal, SessionsModal
+
+    monkeypatch.setattr(session_mod, "PROJECTS_INDEX_FILE", tmp_path / "projects.json")
+
+    ws_a = tmp_path / "proj_a"
+    ws_b = tmp_path / "proj_b"
+    store_a = SessionStore(ws_a / ".talos" / "sessions")
+    store_b = SessionStore(ws_b / ".talos" / "sessions")
+
+    store_a.save(
+        "sess_a1",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "alpha task"}],
+        "gpt-4o",
+    )
+    store_a.save(
+        "sess_a2",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "beta task one two three four five six"}],
+        "gpt-4o",
+    )
+    store_b.save(
+        "sess_b1",
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "other proj task"}],
+        "gpt-4o",
+    )
+
+    cfg = AgentConfig(
+        api_key="test",
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o",
+        provider="openai",
+        workspace_dir=ws_a,
+    )
+    app = TalosApp(cfg, resume_id="sess_a1")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        app._handle_user_submission("/sessions")
+        await pilot.pause()
+        assert isinstance(app.screen, SessionsModal)
+        modal = app.screen
+        assert modal.query_one("#sessions-footer-left").size.height >= 1
+        a2_item = next(i for i in modal._items if i["id"] == "sess_a2")
+        assert a2_item["title"] == "beta task one two three four..."
+
+        # Toggle all projects with ctrl+a
+        assert modal.all_projects is False
+        await pilot.press("ctrl+a")
+        await pilot.pause()
+        assert modal.all_projects is True
+        assert any(i["id"] == "sess_b1" for i in modal._items)
+
+        await pilot.press("ctrl+a")
+        await pilot.pause()
+        assert modal.all_projects is False
+
+        # Filter to 'alpha'
+        modal.query_one("#sessions-filter", Input).value = "alpha"
+        await pilot.pause()
+
+        # Rename highlighted ('sess_a1') via ctrl+r
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert isinstance(app.screen, RenameSessionModal)
+        app.screen.query_one("#rename-input", Input).value = "Renamed Alpha"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, SessionsModal)
+        assert store_a.load("sess_a1")["title"] == "Renamed Alpha"
+        assert app.sessions["sess_a1"].title == "Renamed Alpha"
+
+        # Two-step delete via ctrl+d
+        modal = app.screen
+        modal.query_one("#sessions-filter", Input).value = ""
+        await pilot.pause()
+        opt_list = modal.query_one("#sessions-list", OptionList)
+        # Move to first selectable option if needed and press ctrl+d twice
+        item = modal._highlighted_item()
+        assert item is not None
+        target_id = str(item["id"])
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert modal._confirm_delete_id == target_id
+        assert (ws_a / ".talos" / "sessions" / f"{target_id}.json").is_file()
+
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert modal._confirm_delete_id is None
+        assert not (ws_a / ".talos" / "sessions" / f"{target_id}.json").is_file()
+        assert opt_list.option_count >= 1

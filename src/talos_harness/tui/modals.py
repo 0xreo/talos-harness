@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from textual import events, work
@@ -15,6 +18,7 @@ from talos_harness.providers import (
     discover_all_connected_models,
     get_cached_models,
 )
+from talos_harness.session import SessionStore
 
 
 def _move_option_highlight(opt_list: OptionList, delta: int) -> None:
@@ -693,6 +697,372 @@ class VariantSelectModal(ModalScreen[str | None]):
         if event.option.id is not None:
             val = str(event.option.id)
             self.dismiss("" if val == "__default__" else val)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+def _format_session_day(updated_at: str) -> str:
+    if not updated_at:
+        return "Older"
+    try:
+        dt = datetime.fromisoformat(updated_at.replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return "Older"
+    today = datetime.now().astimezone().date()
+    delta = (today - dt.date()).days
+    if delta == 0:
+        return "Today"
+    if delta == 1:
+        return "Yesterday"
+    return dt.strftime("%a %b %d %Y")
+
+
+class RenameSessionModal(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    RenameSessionModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #rename-box {
+        width: 64;
+        height: auto;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2;
+    }
+    #rename-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #rename-title {
+        width: 1fr;
+        text-style: bold;
+        color: #f4f4f5;
+    }
+    #rename-esc {
+        width: auto;
+        color: #71717a;
+    }
+    #rename-input {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #f4f4f5;
+        margin-bottom: 1;
+    }
+    #rename-input:focus {
+        border: none;
+    }
+    #rename-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #rename-submit {
+        background: #263448;
+        color: #f4f4f5;
+        border: none;
+        min-width: 10;
+        height: 1;
+        padding: 0 2;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "Close")]
+
+    def __init__(self, current_title: str) -> None:
+        super().__init__()
+        self.current_title = current_title
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="rename-box"):
+            with Horizontal(id="rename-header"):
+                yield Static("Rename session", id="rename-title")
+                yield Static("esc", id="rename-esc")
+            yield Input(value=self.current_title, id="rename-input")
+            with Horizontal(id="rename-actions"):
+                yield Button("Submit", id="rename-submit")
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#rename-input", Input)
+        inp.focus()
+        inp.action_end()
+
+    def _submit(self) -> None:
+        val = self.query_one("#rename-input", Input).value.strip()
+        self.dismiss(val if val else None)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "rename-submit":
+            self._submit()
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class SessionsModal(ModalScreen[tuple[str, str] | None]):
+    DEFAULT_CSS = """
+    SessionsModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #sessions-box {
+        width: 78;
+        height: 24;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2 0 2;
+    }
+    #sessions-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #sessions-filter {
+        width: 1fr;
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #f4f4f5;
+    }
+    #sessions-filter:focus {
+        border: none;
+    }
+    #sessions-esc {
+        width: auto;
+        color: #71717a;
+        padding-left: 2;
+    }
+    #sessions-list {
+        background: transparent;
+        border: none;
+        height: 1fr;
+        padding: 0;
+    }
+    #sessions-list > .option-list--option-highlighted {
+        background: #263448;
+        color: #ffffff;
+    }
+    #sessions-footer {
+        height: 3;
+        border-top: solid #27272a;
+        padding: 1 0 0 0;
+    }
+    #sessions-footer-left {
+        width: 1fr;
+        height: 1;
+        color: #a1a1aa;
+    }
+    #sessions-footer-right {
+        width: auto;
+        height: 1;
+        color: #a1a1aa;
+    }
+    """
+
+    BINDINGS = [
+        ("escape", "dismiss_none", "Close"),
+        Binding("ctrl+a", "toggle_all_projects", "Toggle projects", priority=True),
+        Binding("ctrl+r", "rename_highlighted", "Rename", priority=True),
+        Binding("ctrl+d", "delete_highlighted", "Delete", priority=True),
+    ]
+
+    def __init__(
+        self,
+        store: SessionStore,
+        project_name: str,
+        current_session_id: str = "",
+        on_renamed: Callable[[str, str], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self.store = store
+        self.project_name = project_name
+        self.current_session_id = current_session_id
+        self.on_renamed = on_renamed
+        self.all_projects = False
+        self._items: list[dict[str, Any]] = []
+        self._opt_meta: dict[str, dict[str, Any]] = {}
+        self._confirm_delete_id: str | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sessions-box"):
+            with Horizontal(id="sessions-header"):
+                yield Input(
+                    placeholder=f"Search sessions in {self.project_name}",
+                    id="sessions-filter",
+                )
+                yield Static("esc", id="sessions-esc")
+            yield OptionList(id="sessions-list")
+            with Horizontal(id="sessions-footer"):
+                yield Static(
+                    "[bold #e4e4e7]all projects[/bold #e4e4e7] [dim]ctrl+a[/dim]",
+                    id="sessions-footer-left",
+                )
+                yield Static(
+                    "[bold #e4e4e7]delete[/bold #e4e4e7] [dim]ctrl+d[/dim]   "
+                    "[bold #e4e4e7]rename[/bold #e4e4e7] [dim]ctrl+r[/dim]",
+                    id="sessions-footer-right",
+                )
+
+    def on_mount(self) -> None:
+        self._reload_items()
+        self._populate("")
+        self.query_one("#sessions-filter", Input).focus()
+
+    def _reload_items(self) -> None:
+        self._items = self.store.list_sessions(limit=50, all_projects=self.all_projects)
+
+    def _update_chrome(self) -> None:
+        inp = self.query_one("#sessions-filter", Input)
+        inp.placeholder = (
+            "Search sessions"
+            if self.all_projects
+            else f"Search sessions in {self.project_name}"
+        )
+        left = self.query_one("#sessions-footer-left", Static)
+        left.update(
+            "[bold #e4e4e7]current directory[/bold #e4e4e7] [dim]ctrl+a[/dim]"
+            if self.all_projects
+            else "[bold #e4e4e7]all projects[/bold #e4e4e7] [dim]ctrl+a[/dim]"
+        )
+
+    def _populate(self, query: str, preserve_sid: str | None = None) -> None:
+        opt_list = self.query_one("#sessions-list", OptionList)
+        opt_list.clear_options()
+        self._opt_meta.clear()
+        q = query.lower().strip()
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in self._items:
+            hay = f"{item.get('title', '')} {item.get('preview', '')} {item.get('id', '')} {item.get('project', '')}".lower()
+            if q and q not in hay:
+                continue
+            day = _format_session_day(str(item.get("updated_at", "")))
+            grouped.setdefault(day, []).append(item)
+
+        first_idx: int | None = None
+        target_idx: int | None = None
+        for g_idx, (day, day_items) in enumerate(grouped.items()):
+            if g_idx > 0:
+                opt_list.add_option(Option("", disabled=True))
+            opt_list.add_option(Option(f"  [bold #71717a]{day}[/bold #71717a]", disabled=True))
+            for item in day_items:
+                sid = str(item["id"])
+                sdir = str(item.get("sessions_dir", str(self.store.sessions_dir)))
+                opt_id = f"{sdir}::{sid}"
+                self._opt_meta[opt_id] = item
+                if first_idx is None:
+                    first_idx = opt_list.option_count
+                if preserve_sid and sid == preserve_sid:
+                    target_idx = opt_list.option_count
+
+                if self._confirm_delete_id == sid:
+                    label = "[on #e06c75][#111113]  Press ctrl+d again to confirm[/#111113][/on #e06c75]"
+                else:
+                    marker = "[#5b8af5]■[/#5b8af5] " if sid == self.current_session_id else "  "
+                    proj = (
+                        f" [dim]({item.get('project', '')})[/dim]"
+                        if self.all_projects and item.get("project")
+                        else ""
+                    )
+                    label = f"{marker}{item['title']}{proj}"
+                opt_list.add_option(Option(label, id=opt_id))
+
+        if target_idx is not None:
+            opt_list.highlighted = target_idx
+        elif first_idx is not None:
+            opt_list.highlighted = first_idx
+        else:
+            opt_list.add_option(Option("  [dim]No matching sessions[/dim]", disabled=True))
+
+    def _highlighted_item(self) -> dict[str, Any] | None:
+        opt_list = self.query_one("#sessions-list", OptionList)
+        idx = opt_list.highlighted
+        if idx is None:
+            return None
+        opt = opt_list.get_option_at_index(idx)
+        if not opt.id:
+            return None
+        return self._opt_meta.get(str(opt.id))
+
+    def on_key(self, event: events.Key) -> None:
+        opt_list = self.query_one("#sessions-list", OptionList)
+        if event.key in ("up", "down"):
+            if self._confirm_delete_id is not None:
+                self._confirm_delete_id = None
+                self._populate(self.query_one("#sessions-filter", Input).value)
+            _move_option_highlight(opt_list, -1 if event.key == "up" else 1)
+            event.prevent_default()
+            event.stop()
+            return
+        if event.key == "enter":
+            idx = opt_list.highlighted
+            if idx is not None:
+                opt = opt_list.get_option_at_index(idx)
+                if not opt.disabled and opt.id and str(opt.id) in self._opt_meta:
+                    meta = self._opt_meta[str(opt.id)]
+                    self.dismiss((str(meta["id"]), str(meta.get("sessions_dir", self.store.sessions_dir))))
+            event.prevent_default()
+            event.stop()
+            return
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "sessions-filter":
+            self._confirm_delete_id = None
+            self._populate(event.value)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id and str(event.option.id) in self._opt_meta:
+            meta = self._opt_meta[str(event.option.id)]
+            self.dismiss((str(meta["id"]), str(meta.get("sessions_dir", self.store.sessions_dir))))
+
+    def action_toggle_all_projects(self) -> None:
+        self.all_projects = not self.all_projects
+        self._confirm_delete_id = None
+        self._update_chrome()
+        self._reload_items()
+        self._populate(self.query_one("#sessions-filter", Input).value)
+
+    def action_rename_highlighted(self) -> None:
+        item = self._highlighted_item()
+        if not item:
+            return
+        self._confirm_delete_id = None
+        sid = str(item["id"])
+        sdir = str(item.get("sessions_dir", self.store.sessions_dir))
+        cur_title = str(item.get("title", ""))
+
+        def _on_renamed(new_title: str | None) -> None:
+            if not new_title:
+                return
+            try:
+                SessionStore(Path(sdir)).rename_session(sid, new_title)
+            except OSError:
+                return
+            if self.on_renamed is not None:
+                self.on_renamed(sid, new_title)
+            self._reload_items()
+            self._populate(self.query_one("#sessions-filter", Input).value, preserve_sid=sid)
+
+        self.app.push_screen(RenameSessionModal(cur_title), _on_renamed)
+
+    def action_delete_highlighted(self) -> None:
+        item = self._highlighted_item()
+        if not item:
+            return
+        sid = str(item["id"])
+        sdir = str(item.get("sessions_dir", self.store.sessions_dir))
+        q = self.query_one("#sessions-filter", Input).value
+        if self._confirm_delete_id != sid:
+            self._confirm_delete_id = sid
+            self._populate(q, preserve_sid=sid)
+            return
+        SessionStore(Path(sdir)).delete_session(sid)
+        self._confirm_delete_id = None
+        self._reload_items()
+        self._populate(q)
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)

@@ -98,6 +98,12 @@ class SessionTabBar(Horizontal):
                 tab.set_busy(busy)
                 break
 
+    def update_title(self, session_id: str, title: str) -> None:
+        for tab in self.query(TabItem):
+            if tab.session_id == session_id:
+                tab.update_title(title)
+                break
+
     def remove_tab(self, session_id: str) -> None:
         for tab in self.query(TabItem):
             if tab.session_id == session_id:
