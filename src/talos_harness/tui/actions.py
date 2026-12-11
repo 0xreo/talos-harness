@@ -148,6 +148,7 @@ class TalosActionsMixin:
             sess.agent.config.model,
             sess.agent.config.thinking_variant,
             next_mode,
+            sess.agent.config.provider,
         )
 
     def on_message_clicked(self, event: MessageClicked) -> None:
@@ -299,7 +300,7 @@ class TalosActionsMixin:
             except ValueError as e:
                 self.notify(str(e), severity="error")
                 return
-            self.query_one(PromptCard).set_model(m_id, variant)
+            self.query_one(PromptCard).set_model(m_id, variant, provider=p_id)
             self.notify(f"Switched model to {m_id}")
 
         self.push_screen(ModelSelectModal(), _on_selected)
@@ -321,7 +322,7 @@ class TalosActionsMixin:
             for s in self.sessions.values():
                 s.agent.config.thinking_variant = choice
             self.config.thinking_variant = choice
-            self.query_one(PromptCard).set_model(cfg.model, choice)
+            self.query_one(PromptCard).set_model(cfg.model, choice, provider=cfg.provider)
             self.notify(f"Variant set to {choice or 'Default'}")
 
         self.push_screen(VariantSelectModal(variants, current=cfg.thinking_variant), _on_variant)

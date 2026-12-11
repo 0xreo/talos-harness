@@ -450,6 +450,8 @@ async def test_tui_build_plan_mode_switching_and_modal(tmp_path) -> None:
         assert app._active_session().agent.config.mode == "build"
         assert card.mode == "build"
         assert not card.has_class("-plan")
+        assert "shift+tab" in app._format_footer_right(app._active_session())
+        assert "ctrl+p" in app._format_footer_right(app._active_session())
 
         # Tab when popups are closed toggles build -> plan
         await pilot.press("tab")
@@ -499,3 +501,38 @@ async def test_tui_build_plan_mode_switching_and_modal(tmp_path) -> None:
         await pilot.press("enter")
         await pilot.pause()
         assert results == [("approve_build", "")]
+
+        # Context usage replaces shift+tab in footer once chat starts
+        from talos_harness.llm import UsageStats
+
+        active = app._active_session()
+        active.agent.config.context_window = 200_000
+        app._enter_chat_mode(active.id)
+        app._handle_agent_event(
+            "usage",
+            {"usage": UsageStats(prompt_tokens=33900, completion_tokens=100, cached_tokens=0)},
+            active.id,
+        )
+        footer_text = app._format_footer_right(active)
+        assert "33.9K (17%)" in footer_text
+        assert "ctrl+p" in footer_text
+        assert "shift+tab" not in footer_text
+
+        # Resuming an older session without turn_telemetry estimates non-zero context tokens
+        old_store = SessionStore(tmp_path / ".talos" / "sessions")
+        old_store.save(
+            "old1",
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hello " * 100},
+                {"role": "assistant", "content": "world " * 100},
+            ],
+            "gpt-4o",
+        )
+        old_data = old_store.load("old1")
+        active.messages = old_data["messages"]
+        active.turn_telemetry = old_data["turn_telemetry"]
+        app._render_loaded_session(active.id, "gpt-4o")
+        await pilot.pause()
+        assert active.prompt_tokens > 0
+        assert "0 (0%)" not in app._format_footer_right(active)

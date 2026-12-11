@@ -1,3 +1,4 @@
+import json
 import shutil
 import threading
 from dataclasses import asdict, dataclass, field
@@ -42,6 +43,19 @@ from talos_harness.tui.widgets import (
 _log = get_logger("tui.app")
 
 
+def _resolve_session_tokens(
+    messages: list[dict[str, Any]], turn_telemetry: list[dict[str, Any]]
+) -> int:
+    if turn_telemetry:
+        tok = int(turn_telemetry[-1].get("final_prompt_tokens", 0) or 0)
+        if tok > 0:
+            return tok
+    if len(messages) > 1:
+        chars = sum(len(json.dumps(m, default=str)) for m in messages)
+        return max(1, chars // 4)
+    return 0
+
+
 @dataclass
 class ActiveSession:
     id: str
@@ -56,6 +70,7 @@ class ActiveSession:
     md_stream: Any = None
     is_busy: bool = False
     cancel_event: threading.Event | None = None
+    prompt_tokens: int = 0
 
 
 class TalosApp(TalosActionsMixin, App):
@@ -127,6 +142,7 @@ class TalosApp(TalosActionsMixin, App):
                     self.config.model,
                     variant=self.config.thinking_variant,
                     mode=self.config.mode,
+                    provider=self.config.provider,
                     id="prompt-card",
                 )
 
@@ -139,8 +155,8 @@ class TalosApp(TalosActionsMixin, App):
         with Horizontal(id="footer-bar"):
             yield Static(f"[green]●[/green] {mcp_count} {mcp_label}", id="footer-left")
             yield Static(
-                "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands   "
-                "[bold #e4e4e7]ctrl+m[/bold #e4e4e7] models",
+                "[bold #e4e4e7]shift+tab[/bold #e4e4e7] mode   "
+                "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands",
                 id="footer-right",
             )
 
@@ -199,15 +215,19 @@ class TalosApp(TalosActionsMixin, App):
             plan_approval_handler=self._plan_approval_bridge,
             session_id=s_id,
         )
+        ckpts = turn_checkpoints if turn_checkpoints is not None else []
+        tels = turn_telemetry if turn_telemetry is not None else []
+        msgs = messages if messages is not None else [
+            {"role": "system", "content": sess_agent.system_prompt}
+        ]
         sess = ActiveSession(
             id=s_id,
             title=title,
             agent=sess_agent,
-            messages=messages if messages is not None else [
-                {"role": "system", "content": sess_agent.system_prompt}
-            ],
-            turn_checkpoints=turn_checkpoints if turn_checkpoints is not None else [],
-            turn_telemetry=turn_telemetry if turn_telemetry is not None else [],
+            messages=msgs,
+            turn_checkpoints=ckpts,
+            turn_telemetry=tels,
+            prompt_tokens=_resolve_session_tokens(msgs, tels),
         )
         sess_agent.on_event = lambda et, d, _s=sess: self._on_agent_event(et, d, _s.id)
         self.sessions[s_id] = sess
@@ -271,7 +291,30 @@ class TalosApp(TalosActionsMixin, App):
             sess.agent.config.model,
             sess.agent.config.thinking_variant,
             sess.agent.config.mode,
+            sess.agent.config.provider,
         )
+        self._update_footer_right(sess)
+
+    def _format_footer_right(self, sess: ActiveSession | None) -> str:
+        if sess is None or not sess.in_chat:
+            return (
+                "[bold #e4e4e7]shift+tab[/bold #e4e4e7] mode   "
+                "[bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands"
+            )
+        tok = max(0, sess.prompt_tokens)
+        tok_str = f"{tok / 1000:.1f}K" if tok >= 1000 else str(tok)
+        ctx_win = max(1, sess.agent.config.context_window)
+        pct = min(100, round(tok * 100 / ctx_win))
+        return f"[dim]{tok_str} ({pct}%)[/dim]   [bold #e4e4e7]ctrl+p[/bold #e4e4e7] commands"
+
+    def _update_footer_right(self, sess: ActiveSession | None = None) -> None:
+        target = sess
+        if target is None and self.active_session_id and self.active_session_id in self.sessions:
+            target = self.sessions[self.active_session_id]
+        try:
+            self.query_one("#footer-right", Static).update(self._format_footer_right(target))
+        except Exception:
+            pass
 
     def on_tab_item_selected(self, event: TabItem.Selected) -> None:
         self.switch_to_session(event.session_id)
@@ -327,13 +370,17 @@ class TalosApp(TalosActionsMixin, App):
             self.sessions[sid].in_chat = True
         if sid == self.active_session_id and not self.screen.has_class("in-chat"):
             self.screen.add_class("in-chat")
+        if sid == self.active_session_id:
+            self._update_footer_right(self.sessions.get(sid) if sid else None)
 
     def _exit_chat_mode(self) -> None:
         if self.active_session_id and self.active_session_id in self.sessions:
             self.sessions[self.active_session_id].in_chat = False
+            self.sessions[self.active_session_id].prompt_tokens = 0
         if self.screen.has_class("in-chat"):
             self.screen.remove_class("in-chat")
             self.query_one(QuickActionsBox).refresh_actions()
+        self._update_footer_right()
 
     def _append_to_chat(self, widget, session_id: str | None = None) -> None:
         scroll = self._active_scroll(session_id)
@@ -352,6 +399,7 @@ class TalosApp(TalosActionsMixin, App):
         sess = self.sessions.get(sid) if sid else None
         if sess is None:
             return
+        sess.prompt_tokens = _resolve_session_tokens(sess.messages, sess.turn_telemetry)
         self._enter_chat_mode(sid)
         render_session_messages(
             self._active_scroll(sid),
@@ -575,7 +623,11 @@ class TalosApp(TalosActionsMixin, App):
             header = f"[bold]TODOs ({done}/{len(items)} done)[/bold]\n"
             self._append_to_chat(Static(header + "\n".join(lines), classes="todo-card"), session_id=sid)
         elif event_type == "usage":
-            pass
+            u = data.get("usage")
+            if u is not None:
+                sess.prompt_tokens = int(getattr(u, "prompt_tokens", 0) or 0)
+                if sid == self.active_session_id:
+                    self._update_footer_right(sess)
         elif event_type == "assistant":
             sess.active_tool_group = None
             if data.get("streamed") is True:
@@ -584,6 +636,9 @@ class TalosApp(TalosActionsMixin, App):
             self._append_to_chat(AssistantMessage(content, sess.agent.config.model), session_id=sid)
         elif event_type == "compacted":
             sess.active_tool_group = None
+            sess.prompt_tokens = 0
+            if sid == self.active_session_id:
+                self._update_footer_right(sess)
             before = data.get("before", 0)
             after = data.get("after", 0)
             self._append_note(f"Context compacted ({before} -> {after} messages)", session_id=sid)
@@ -600,6 +655,9 @@ class TalosApp(TalosActionsMixin, App):
             entry = asdict(tel)
             entry["turn_idx"] = sum(1 for m in sess.messages[1:] if m.get("role") == "user")
             sess.turn_telemetry.append(entry)
+            sess.prompt_tokens = tel.final_prompt_tokens
+            if sid == self.active_session_id:
+                self._update_footer_right(sess)
             scroll.mount(Static(f"[dim]{sess.agent.config.model}[/dim]", classes="assistant-footer"))
             scroll.mount(TelemetryCard(data, classes="telemetry-card"))
             scroll.scroll_end(animate=False)
@@ -614,6 +672,7 @@ class TalosApp(TalosActionsMixin, App):
                     sess.agent.config.model,
                     sess.agent.config.thinking_variant,
                     str(data.get("mode") or sess.agent.config.mode),
+                    sess.agent.config.provider,
                 )
         elif event_type == "error":
             self._append_note(f"[red]Error: {data.get('error', '')}[/red]", session_id=sid)

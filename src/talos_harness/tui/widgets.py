@@ -382,38 +382,66 @@ class PromptInput(TextArea):
 
 
 class PromptCard(Vertical):
-    def __init__(self, model: str, variant: str = "", mode: str = "build", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        model: str,
+        variant: str = "",
+        mode: str = "build",
+        provider: str = "",
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.model = model
         self.variant = variant
         self.mode = mode if mode in ("build", "plan") else "build"
+        self.provider = provider
         self.border_title = "INPUT"
         if self.mode == "plan":
             self.add_class("-plan")
 
     @staticmethod
-    def format_footer(model: str, variant: str = "", mode: str = "build") -> str:
+    def _provider_label(provider: str) -> str:
+        if not provider:
+            return "custom"
+        from talos_harness.providers import PROVIDERS
+
+        spec = PROVIDERS.get(provider)
+        return spec.name if spec is not None else provider
+
+    @staticmethod
+    def format_footer(
+        model: str, variant: str = "", mode: str = "build", provider: str = ""
+    ) -> str:
         mode_tag = (
             "[bold #a78bfa]Plan[/bold #a78bfa]"
             if mode == "plan"
             else "[bold #5b8af5]Build[/bold #5b8af5]"
         )
-        base = f"{mode_tag} · [bold #e4e4e7]{model}[/bold #e4e4e7] [dim]talos[/dim]"
+        prov_label = PromptCard._provider_label(provider)
+        base = f"{mode_tag} · [bold #e4e4e7]{model}[/bold #e4e4e7] [dim]{prov_label}[/dim]"
         if variant:
             return f"{base} · [bold #e5a553]{variant}[/bold #e5a553]"
         return base
 
-    def set_model(self, model: str, variant: str = "", mode: str | None = None) -> None:
+    def set_model(
+        self,
+        model: str,
+        variant: str = "",
+        mode: str | None = None,
+        provider: str | None = None,
+    ) -> None:
         self.model = model
         self.variant = variant
         if mode in ("build", "plan"):
             self.mode = mode
+        if provider is not None:
+            self.provider = provider
         if self.mode == "plan":
             self.add_class("-plan")
         else:
             self.remove_class("-plan")
         self.query_one("#prompt-footer", Static).update(
-            self.format_footer(self.model, self.variant, self.mode)
+            self.format_footer(self.model, self.variant, self.mode, self.provider)
         )
 
     def compose(self):
@@ -421,7 +449,10 @@ class PromptCard(Vertical):
             yield Static("> ", id="prompt-caret")
             yield PromptInput(id="prompt-input")
         yield Rule(line_style="solid", id="prompt-divider")
-        yield Static(self.format_footer(self.model, self.variant, self.mode), id="prompt-footer")
+        yield Static(
+            self.format_footer(self.model, self.variant, self.mode, self.provider),
+            id="prompt-footer",
+        )
 
 
 class MessageClicked(Message):
