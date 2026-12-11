@@ -265,3 +265,70 @@ async def test_message_click_modal_and_actions(tmp_path):
         await pilot.pause()
         assert len(app.sessions["s1"].messages) == 3
         assert app.query_one("#prompt-input", PromptInput).text == "second prompt"
+
+
+def test_thinking_variants_and_payloads() -> None:
+    from talos_harness.llm import _to_anthropic_payload
+    from talos_harness.providers import get_model_variants
+
+    assert get_model_variants("openai", "gpt-4o") == []
+    assert get_model_variants("openai", "o3-mini") == ["low", "medium", "high"]
+    assert get_model_variants("openai", "gpt-5.3-codex") == ["low", "medium", "high", "xhigh"]
+    assert get_model_variants("anthropic", "claude-sonnet-4-20250514") == [
+        "low",
+        "medium",
+        "high",
+        "max",
+    ]
+
+    payload = _to_anthropic_payload(
+        "claude-sonnet-4-20250514",
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        stream=False,
+        max_tokens=8192,
+        thinking_variant="high",
+    )
+    assert payload["thinking"] == {"type": "enabled", "budget_tokens": 16384}
+    assert payload["max_tokens"] > 16384
+
+
+@pytest.mark.anyio
+async def test_thinking_modal_flow(tmp_path) -> None:
+    from textual.widgets import OptionList
+
+    from talos_harness.tui.modals import VariantSelectModal
+    from talos_harness.tui.widgets import PromptCard
+
+    cfg = AgentConfig(
+        api_key="test",
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o",
+        provider="openai",
+        workspace_dir=tmp_path,
+    )
+    app = TalosApp(cfg)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+
+        # Non-reasoning model: /thinking should NOT open VariantSelectModal
+        app._handle_user_submission("/thinking")
+        await pilot.pause()
+        assert not isinstance(app.screen, VariantSelectModal)
+
+        # Switch to reasoning model -> /thinking opens VariantSelectModal
+        app._active_session().agent.config.model = "o3-mini"
+        app.config.model = "o3-mini"
+        app._handle_user_submission("/thinking")
+        await pilot.pause()
+        assert isinstance(app.screen, VariantSelectModal)
+
+        opt_list = app.screen.query_one("#variant-list", OptionList)
+        # Select 'high' (index 3: Default=0, low=1, medium=2, high=3)
+        opt_list.highlighted = 3
+        await pilot.press("enter")
+        await pilot.pause()
+
+        assert not isinstance(app.screen, VariantSelectModal)
+        assert app._active_session().agent.config.thinking_variant == "high"
+        assert app.query_one(PromptCard).variant == "high"

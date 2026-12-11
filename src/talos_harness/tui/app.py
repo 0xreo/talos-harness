@@ -122,7 +122,11 @@ class TalosApp(TalosActionsMixin, App):
             with Vertical(id="prompt-wrap"):
                 yield SlashPopup(id="slash-popup")
                 yield AtFilePopup(self.config.workspace_dir, id="at-file-popup")
-                yield PromptCard(self.config.model, id="prompt-card")
+                yield PromptCard(
+                    self.config.model,
+                    variant=self.config.thinking_variant,
+                    id="prompt-card",
+                )
 
         mcp_count = (
             self._active_session().agent.mcp_manager.server_count

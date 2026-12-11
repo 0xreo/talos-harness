@@ -400,6 +400,7 @@ PALETTE_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         "Models & Providers",
         [
             ("Switch model", "ctrl+m", "/models"),
+            ("Switch thinking variant", "/thinking", "/thinking"),
             ("Connect provider", "/connect", "/connect"),
         ],
     ),
@@ -614,6 +615,84 @@ class MessageActionsModal(ModalScreen[str | None]):
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id:
             self.dismiss(str(event.option.id))
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class VariantSelectModal(ModalScreen[str | None]):
+    DEFAULT_CSS = """
+    VariantSelectModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.7);
+    }
+    #variant-box {
+        width: 56;
+        height: auto;
+        max-height: 16;
+        background: #111113;
+        border: solid #27272a;
+        padding: 1 2;
+    }
+    #variant-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #variant-title {
+        width: 1fr;
+        text-style: bold;
+        color: #f4f4f5;
+    }
+    #variant-esc {
+        width: auto;
+        color: #71717a;
+    }
+    #variant-list {
+        background: transparent;
+        border: none;
+        height: auto;
+        max-height: 10;
+        padding: 0;
+    }
+    #variant-list > .option-list--option-highlighted {
+        background: #263448;
+        color: #ffffff;
+    }
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "Close")]
+
+    def __init__(self, variants: list[str], current: str = "") -> None:
+        super().__init__()
+        self.variants = variants
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="variant-box"):
+            with Horizontal(id="variant-header"):
+                yield Static("Select variant", id="variant-title")
+                yield Static("esc", id="variant-esc")
+            yield OptionList(id="variant-list")
+
+    def on_mount(self) -> None:
+        opt_list = self.query_one("#variant-list", OptionList)
+        choices: list[tuple[str, str]] = [("__default__", "Default")] + [
+            (v, v) for v in self.variants
+        ]
+        active_idx = 0
+        for idx, (opt_id, label) in enumerate(choices):
+            is_active = (opt_id == "__default__" and not self.current) or (opt_id == self.current)
+            marker = "[#5b8af5]■[/#5b8af5] " if is_active else "  "
+            if is_active:
+                active_idx = idx
+            opt_list.add_option(Option(f"{marker}{label}", id=opt_id))
+        opt_list.highlighted = active_idx
+        opt_list.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id is not None:
+            val = str(event.option.id)
+            self.dismiss("" if val == "__default__" else val)
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)

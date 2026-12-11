@@ -10,7 +10,7 @@ from textual.widgets import OptionList, Static, TextArea
 
 from talos_harness.commands import handle_command
 from talos_harness.logs import get_logger
-from talos_harness.providers import invalidate_model_cache
+from talos_harness.providers import get_model_variants, invalidate_model_cache
 from talos_harness.session import _is_synthetic_image_msg, new_session_id
 from talos_harness.tui.modals import (
     ApprovalModal,
@@ -19,12 +19,14 @@ from talos_harness.tui.modals import (
     MessageActionsModal,
     ModelSelectModal,
     ProviderSelectModal,
+    VariantSelectModal,
 )
 from talos_harness.tui.session_view import repair_orphaned_tool_calls
 from talos_harness.tui.tabs import SessionTabBar
 from talos_harness.tui.widgets import (
     AtFilePopup,
     MessageClicked,
+    PromptCard,
     PromptInput,
     QuickActionsBox,
     SlashPopup,
@@ -261,21 +263,43 @@ class TalosActionsMixin:
             if not choice:
                 return
             p_id, m_id = choice
+            variant = ""
             try:
                 for s in self.sessions.values():
                     s.agent.switch_model(p_id, m_id)
                 if self.active_session_id and self.active_session_id in self.sessions:
                     active_cfg = self.sessions[self.active_session_id].agent.config
+                    variant = active_cfg.thinking_variant
                     self.config = dc_replace(active_cfg, default_headers=dict(active_cfg.default_headers))
             except ValueError as e:
                 self.notify(str(e), severity="error")
                 return
-            self.query_one("#prompt-footer", Static).update(
-                f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{m_id}[/bold #e4e4e7] [dim]talos[/dim]"
-            )
+            self.query_one(PromptCard).set_model(m_id, variant)
             self.notify(f"Switched model to {m_id}")
 
         self.push_screen(ModelSelectModal(), _on_selected)
+
+    def action_select_variant(self) -> None:
+        sess = self._active_session() if self.active_session_id in self.sessions else None
+        cfg = sess.agent.config if sess is not None else self.config
+        variants = get_model_variants(cfg.provider, cfg.model)
+        if not variants:
+            self.notify(
+                "The current model does not support any variants.",
+                title="No variants available",
+            )
+            return
+
+        def _on_variant(choice: str | None) -> None:
+            if choice is None:
+                return
+            for s in self.sessions.values():
+                s.agent.config.thinking_variant = choice
+            self.config.thinking_variant = choice
+            self.query_one(PromptCard).set_model(cfg.model, choice)
+            self.notify(f"Variant set to {choice or 'Default'}")
+
+        self.push_screen(VariantSelectModal(variants, current=cfg.thinking_variant), _on_variant)
 
     def action_open_connect_provider(self, reopen_models: bool = False) -> None:
         def _on_provider(provider_id: str | None) -> None:
@@ -300,6 +324,9 @@ class TalosActionsMixin:
     def _handle_user_submission(self, text: str) -> None:
         if text.strip() == "/models":
             self.action_select_model()
+            return
+        if text.strip() in ("/thinking", "/variant"):
+            self.action_select_variant()
             return
         if text.strip() == "/connect":
             self.action_open_connect_provider()

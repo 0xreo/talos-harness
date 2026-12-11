@@ -513,3 +513,69 @@ def get_default_model(provider_id: str) -> str:
                 if s.provider_id == provider_id:
                     return s.id
     return ""
+
+
+_REASONING_MODEL_PREFIXES = (
+    "o1",
+    "o3",
+    "o4",
+    "gpt-5",
+    "codex",
+    "claude-3-7",
+    "claude-3.7",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "claude-haiku-4",
+    "gemini-2.5",
+    "gemini-3",
+    "deepseek-r1",
+    "deepseek-reasoner",
+    "qwq",
+    "qwen3",
+    "grok-3-mini",
+    "grok-4",
+)
+
+
+def _is_known_reasoning_model(model_id: str) -> bool:
+    low = model_id.lower().split("/")[-1]
+    if "gpt-5-chat" in low:
+        return False
+    return any(low.startswith(p) or p in low for p in _REASONING_MODEL_PREFIXES)
+
+
+def get_model_variants(provider_id: str, model_id: str) -> list[str]:
+    """Return supported thinking variants for (provider_id, model_id), or [] if unsupported."""
+    if not model_id:
+        return []
+
+    supports_reasoning: bool | None = None
+    cached = get_cached_models()
+    if cached:
+        for _, specs in cached:
+            for s in specs:
+                if s.id == model_id and (not provider_id or s.provider_id == provider_id):
+                    supports_reasoning = "Reasoning" in s.capabilities
+                    break
+            if supports_reasoning is not None:
+                break
+
+    if supports_reasoning is None:
+        with _CACHE_LOCK:
+            reg = _REGISTRY_CACHE
+        if isinstance(reg, dict) and provider_id:
+            meta = _lookup_registry_meta(reg, provider_id, model_id)
+            if meta and "reasoning" in meta:
+                supports_reasoning = bool(meta.get("reasoning"))
+
+    if supports_reasoning is False:
+        return []
+    if supports_reasoning is None and not _is_known_reasoning_model(model_id):
+        return []
+
+    low = model_id.lower()
+    if provider_id == "anthropic" or "claude" in low:
+        return ["low", "medium", "high", "max"]
+    if any(k in low for k in ("gpt-5.2", "gpt-5.3", "codex")):
+        return ["low", "medium", "high", "xhigh"]
+    return ["low", "medium", "high"]

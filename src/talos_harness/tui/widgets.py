@@ -373,20 +373,30 @@ class PromptInput(TextArea):
 
 
 class PromptCard(Vertical):
-    def __init__(self, model: str, **kwargs: Any) -> None:
+    def __init__(self, model: str, variant: str = "", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.model = model
+        self.variant = variant
         self.border_title = "INPUT"
+
+    @staticmethod
+    def format_footer(model: str, variant: str = "") -> str:
+        base = f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{model}[/bold #e4e4e7] [dim]talos[/dim]"
+        if variant:
+            return f"{base} · [bold #e5a553]{variant}[/bold #e5a553]"
+        return base
+
+    def set_model(self, model: str, variant: str = "") -> None:
+        self.model = model
+        self.variant = variant
+        self.query_one("#prompt-footer", Static).update(self.format_footer(model, variant))
 
     def compose(self):
         with Horizontal(id="prompt-input-row"):
             yield Static("> ", id="prompt-caret")
             yield PromptInput(id="prompt-input")
         yield Rule(line_style="solid", id="prompt-divider")
-        yield Static(
-            f"[bold #5b8af5]Build[/bold #5b8af5] · [bold #e4e4e7]{self.model}[/bold #e4e4e7] [dim]talos[/dim]",
-            id="prompt-footer",
-        )
+        yield Static(self.format_footer(self.model, self.variant), id="prompt-footer")
 
 
 class MessageClicked(Message):

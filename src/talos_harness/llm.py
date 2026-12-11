@@ -197,6 +197,14 @@ def _execute_with_retry(
             raise
 
 
+_ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "max": 32768,
+}
+
+
 class _AnthropicTransport:
     """Single-attempt sync and streaming transport for Anthropic Messages API."""
 
@@ -216,9 +224,12 @@ class _AnthropicTransport:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 8192,
+        thinking_variant: str = "",
     ) -> tuple[_CompatMessage, UsageStats]:
         url = f"{base_url.rstrip('/')}/messages"
-        body = _to_anthropic_payload(model, messages, tools, stream=False, max_tokens=max_tokens)
+        body = _to_anthropic_payload(
+            model, messages, tools, stream=False, max_tokens=max_tokens, thinking_variant=thinking_variant
+        )
         shared = _get_anthropic_client()
         if shared is not None:
             resp = shared.post(url, headers=self._headers(api_key), json=body)
@@ -268,9 +279,12 @@ class _AnthropicTransport:
         max_tokens: int = 8192,
         content_parts: list[str] | None = None,
         tool_calls_list: list[dict[str, Any]] | None = None,
+        thinking_variant: str = "",
     ) -> tuple[dict[str, Any], UsageStats]:
         url = f"{base_url.rstrip('/')}/messages"
-        body = _to_anthropic_payload(model, messages, tools, stream=True, max_tokens=max_tokens)
+        body = _to_anthropic_payload(
+            model, messages, tools, stream=True, max_tokens=max_tokens, thinking_variant=thinking_variant
+        )
         c_parts = content_parts if content_parts is not None else []
         tc_list = tool_calls_list if tool_calls_list is not None else []
         block_idx_to_tc: dict[int, int] = {}
@@ -360,11 +374,22 @@ class _OpenAITransport:
         model: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        thinking_variant: str = "",
     ) -> tuple[Any, UsageStats]:
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
-        response = client.chat.completions.create(**kwargs)
+        if thinking_variant:
+            kwargs["reasoning_effort"] = thinking_variant
+        try:
+            response = client.chat.completions.create(**kwargs)
+        except BadRequestError as e:
+            _check_overflow(e)
+            if "reasoning" in str(e).lower() and "reasoning_effort" in kwargs:
+                kwargs.pop("reasoning_effort", None)
+                response = client.chat.completions.create(**kwargs)
+            else:
+                raise
         return response.choices[0].message, _extract_usage(response.usage)
 
     def stream_open_once(self, client: OpenAI, kwargs: dict[str, Any]) -> Any:
@@ -372,8 +397,15 @@ class _OpenAITransport:
             return client.chat.completions.create(**kwargs)
         except BadRequestError as e:
             _check_overflow(e)
-            if "stream_options" in str(e).lower() and "stream_options" in kwargs:
+            msg = str(e).lower()
+            retried = False
+            if "stream_options" in msg and "stream_options" in kwargs:
                 kwargs.pop("stream_options", None)
+                retried = True
+            if "reasoning" in msg and "reasoning_effort" in kwargs:
+                kwargs.pop("reasoning_effort", None)
+                retried = True
+            if retried:
                 return client.chat.completions.create(**kwargs)
             raise
 
@@ -390,6 +422,7 @@ def _call_anthropic_sync(
     max_retries: int = 5,
     max_tokens: int = 8192,
     client: OpenAI | None = None,
+    thinking_variant: str = "",
 ) -> tuple[_CompatMessage, UsageStats]:
     transport = _AnthropicTransport()
     return _execute_with_retry(
@@ -400,6 +433,7 @@ def _call_anthropic_sync(
             messages,
             tools,
             max_tokens=max_tokens,
+            thinking_variant=thinking_variant,
         ),
         client=client,
         cancel_event=cancel_event,
@@ -420,6 +454,7 @@ def call_llm(
     rotate_key: Callable[[int], str | None] | None = None,
     max_retries: int = 5,
     max_tokens: int = 8192,
+    thinking_variant: str = "",
 ):
     if _is_anthropic_target(client, provider):
         return _call_anthropic_sync(
@@ -434,11 +469,14 @@ def call_llm(
             max_retries=max_retries,
             max_tokens=max_tokens,
             client=client,
+            thinking_variant=thinking_variant,
         )
 
     transport = _OpenAITransport()
     return _execute_with_retry(
-        lambda: transport.sync_once(client, model, messages, tools),
+        lambda: transport.sync_once(
+            client, model, messages, tools, thinking_variant=thinking_variant
+        ),
         client=client,
         cancel_event=cancel_event,
         on_retry=on_retry,
@@ -516,6 +554,7 @@ def _to_anthropic_payload(
     tools: list[dict[str, Any]] | None,
     stream: bool,
     max_tokens: int = 8192,
+    thinking_variant: str = "",
 ) -> dict[str, Any]:
     system_text = ""
     anth_msgs: list[dict[str, Any]] = []
@@ -564,6 +603,11 @@ def _to_anthropic_payload(
         "messages": anth_msgs,
         "stream": stream,
     }
+    budget = _ANTHROPIC_THINKING_BUDGETS.get(thinking_variant)
+    if budget:
+        payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        if payload["max_tokens"] <= budget:
+            payload["max_tokens"] = budget + 4096
     if system_text:
         payload["system"] = [
             {"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}
@@ -594,6 +638,7 @@ def _call_anthropic_stream(
     max_retries: int = 5,
     client: OpenAI | None = None,
     max_tokens: int = 8192,
+    thinking_variant: str = "",
 ) -> tuple[dict[str, Any], UsageStats]:
     transport = _AnthropicTransport()
     content_parts: list[str] = []
@@ -611,6 +656,7 @@ def _call_anthropic_stream(
             max_tokens=max_tokens,
             content_parts=content_parts,
             tool_calls_list=tool_calls_list,
+            thinking_variant=thinking_variant,
         ),
         client=client,
         cancel_event=cancel_event,
@@ -634,6 +680,7 @@ def call_llm_stream(
     rotate_key: Callable[[int], str | None] | None = None,
     max_retries: int = 5,
     max_tokens: int = 8192,
+    thinking_variant: str = "",
 ) -> tuple[dict[str, Any], UsageStats]:
     if _is_anthropic_target(client, provider):
         return _call_anthropic_stream(
@@ -650,6 +697,7 @@ def call_llm_stream(
             max_retries=max_retries,
             client=client,
             max_tokens=max_tokens,
+            thinking_variant=thinking_variant,
         )
 
     kwargs: dict[str, Any] = {
@@ -660,6 +708,8 @@ def call_llm_stream(
     }
     if tools:
         kwargs["tools"] = tools
+    if thinking_variant:
+        kwargs["reasoning_effort"] = thinking_variant
 
     transport = _OpenAITransport()
     stream = _execute_with_retry(

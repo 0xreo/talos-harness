@@ -17,6 +17,7 @@ COMMANDS: dict[str, str] = {
     "/install-skill": "Install a skill from GitHub",
     "/compact": "Summarize older history to free context",
     "/models": "Switch model",
+    "/thinking": "Switch model variant",
     "/connect": "Connect a provider API key",
     "/help": "Show available commands",
     "/exit": "Quit",

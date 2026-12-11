@@ -15,7 +15,7 @@ from talos_harness.history import ToolOutputSpiller, strip_old_tool_outputs, swe
 from talos_harness.llm import CancelledError, ContextOverflowError, call_llm_stream, create_client
 from talos_harness.mcp_client import McpManager
 from talos_harness.permissions import PermissionManager, execute_tool_with_policy
-from talos_harness.providers import PROVIDERS, lookup_context_window
+from talos_harness.providers import PROVIDERS, get_model_variants, lookup_context_window
 from talos_harness.pty_shell import InteractiveShellManager
 from talos_harness.sandbox import (
     BackgroundJobRegistry,
@@ -272,6 +272,10 @@ class Agent:
         self.config.default_headers = headers
         self.config.model = model_id
         self.config.provider = provider_id
+        if self.config.thinking_variant and self.config.thinking_variant not in get_model_variants(
+            provider_id, model_id
+        ):
+            self.config.thinking_variant = ""
         ctx_win = lookup_context_window(provider_id, model_id)
         if ctx_win:
             self.config.context_window = ctx_win
@@ -479,6 +483,7 @@ class Agent:
                 provider=self.config.provider,
                 on_retry=_on_retry,
                 rotate_key=self._rotate_key,
+                thinking_variant=self.config.thinking_variant,
             )
         except ContextOverflowError:
             step_runner.cancel_and_reset()
@@ -499,6 +504,7 @@ class Agent:
                 provider=self.config.provider,
                 on_retry=_on_retry,
                 rotate_key=self._rotate_key,
+                thinking_variant=self.config.thinking_variant,
             )
 
     def _finalize_turn_telemetry(self, turn_start: float, steps_telemetry: list[StepTelemetry]) -> None:
